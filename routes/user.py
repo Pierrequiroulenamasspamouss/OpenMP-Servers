@@ -3,10 +3,13 @@ import uuid
 import os
 import random
 import json
+import time
 import requests
 from utils.db import player_exists, link_discord_to_player, get_uid_by_discord_id
 from urllib.parse import quote
 from config import Config
+
+PENDING_DISCORD_TTL_SECONDS = 3600  # 1 hour
 
 user_bp = Blueprint('user', __name__)
 
@@ -153,10 +156,12 @@ def link_identity(user_id):
         conn = get_db_connection()
         
         # Try to get extra info from pending cache
-        profile = pending_discord_logins.get(user_id, {})
+        raw = pending_discord_logins.get(user_id, {})
+        profile = raw['profile'] if isinstance(raw, dict) and 'profile' in raw else raw
         if not profile and external_id:
             # Fallback: find any pending login for this discord ID
-            for p_uid, p_profile in pending_discord_logins.items():
+            for p_uid, p_raw in pending_discord_logins.items():
+                p_profile = p_raw['profile'] if isinstance(p_raw, dict) and 'profile' in p_raw else p_raw
                 if str(p_profile.get('id')) == str(external_id):
                     profile = p_profile
                     break
@@ -292,7 +297,8 @@ def relink_identity_reverse(user_id, anon_id):
     discord_json = json.dumps({"id": external_id, "uids": [str(user_id)]})
     
     # Get extra info if available
-    profile = pending_discord_logins.get(user_id, {})
+    raw = pending_discord_logins.get(user_id, {})
+    profile = raw['profile'] if isinstance(raw, dict) and 'profile' in raw else raw
     discord_username = profile.get('username', '')
     discord_avatar = profile.get('avatar', '')
     
@@ -464,7 +470,7 @@ def discord_callback():
     # This allows the game to trigger the conflict resolution UI (Save Selection)
     # the target_uid here is the game UID passed via 'state' (which is 'uid' here)
     target_uid = uid if uid else discord_id
-    pending_discord_logins[target_uid] = user_profile
+    pending_discord_logins[target_uid] = {"profile": user_profile, "ts": time.time()}
     
     print(f"[DISCORD] Auth successful for Discord {user_profile.get('username')} ({discord_id}). Pending link for game UID {target_uid}")
     
@@ -487,14 +493,24 @@ def fb_login():
 def discord_status_check():
     """Checks for Discord linkage status for a given UID."""
     uid = request.args.get('uid', '')
+
+    # Purge stale entries (older than TTL)
+    now = time.time()
+    stale = [k for k, v in list(pending_discord_logins.items())
+             if isinstance(v, dict) and 'ts' in v and now - v['ts'] > PENDING_DISCORD_TTL_SECONDS]
+    for k in stale:
+        print(f"[AUTH] Purging stale pending login for UID {k}")
+        del pending_discord_logins[k]
+
     # Check pending logins first (this is what the game is waiting for)
     if uid in pending_discord_logins:
-        profile = pending_discord_logins[uid]
+        entry = pending_discord_logins[uid]
+        profile = entry['profile'] if isinstance(entry, dict) and 'profile' in entry else entry
         discord_id = profile.get('id')
         print(f"[AUTH] Status check: UID {uid} has pending Discord link {discord_id}")
         return jsonify({
-            "status": "success", 
-            "token": "discord_pending", 
+            "status": "success",
+            "token": "discord_pending",
             "uid": discord_id  # Return Discord ID so game uses it as social ID
         })
 

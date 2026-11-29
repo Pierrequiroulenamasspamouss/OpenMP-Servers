@@ -226,6 +226,8 @@ def upload_save():
 
     # Always ensure lastPlayedTime is set to a future timestamp (2000000000) so server save overrides local device save
     fields_to_update['lastPlayedTime'] = 2000000000
+    # Always keep pendingTransactions empty
+    fields_to_update['pendingTransactions'] = '[]'
 
     conn = get_db_connection()
     set_clauses = [f"{k} = ?" for k in fields_to_update.keys()]

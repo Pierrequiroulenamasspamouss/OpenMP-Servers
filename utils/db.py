@@ -145,11 +145,11 @@ def init_db():
     except sqlite3.OperationalError:
         pass
     try:
-        conn.execute("ALTER TABLE players ADD COLUMN custom_avatar TEXT")
-    except sqlite3.OperationalError:
-        pass
-    try:
-        conn.execute("ALTER TABLE players ADD COLUMN custom_name TEXT")
+        conn.execute("ALTER TABLE players ADD COLUM N custom_avatar TEXT")
+    except sqlite3.OperationalError:    
+        pass    
+    try:    
+        conn.execute("ALTER TABLE players ADD COLUM N custom_name TEXT")
     except sqlite3.OperationalError:
         pass
     try:
@@ -731,7 +731,7 @@ def update_player_in_db(user_id, player_data):
         'nextId': player_data.get('nextId', 0),
         'villainQueue': json.dumps(player_data.get('villainQueue', [])),
         'inventory': json.dumps(player_data.get('inventory', [])),
-        'pendingTransactions': json.dumps(player_data.get('pendingTransactions', [])),
+        'pendingTransactions': '[]',
         'unlocks': json.dumps(incoming_unlocks),
         'purchasedSales': json.dumps(player_data.get('purchasedSales', [])),
         'triggers': json.dumps(player_data.get('triggers', [])),
@@ -807,6 +807,8 @@ def get_player_data(user_id):
             
     # CRITICAL: Return the specific ID the client expects
     data['ID'] = str(user_id)
+    # Ensure pendingTransactions is always empty so clients are never locked by stale store transactions
+    data['pendingTransactions'] = []
     return data
 
 def player_exists(user_id):

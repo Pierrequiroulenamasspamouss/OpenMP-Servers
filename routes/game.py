@@ -289,6 +289,8 @@ def save_gamestate(user_id):
                 else:
                     inventory.append({"$type": "Kampai.Game.SpecialEventItem, Assembly-CSharp", "Definition": 110000, "ID": 99001100, "HasEnded": True})
                 player_data["inventory"] = inventory
+            # Clear pending transactions so stuck client purchases are not persisted
+            player_data["pendingTransactions"] = []
             update_player_in_db(user_id, player_data)
         except Exception as e:
             print(f"[GAME] ERROR UPDATING DATABASE: {e}")

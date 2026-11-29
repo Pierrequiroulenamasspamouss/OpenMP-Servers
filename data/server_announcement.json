@@ -1,3 +1,7 @@
 {
-  "enabled": false
+  "enabled": true,
+  "free_gift": true,
+  "message": "Welcome players!",
+  "pack_id": "55000",
+  "title": "Hello world"
 }
