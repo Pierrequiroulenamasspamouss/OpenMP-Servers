@@ -28,7 +28,7 @@
       "definitions": "{BASE_URL}/rest/definitions/0.json",
       "isAllowed": true,
       "isNudgeAllowed": false,
-      "latestVersion": "0.0.6",
+      "latestVersion": "0.0.7",
       "updateUrl": "https://github.com/Pierrequiroulenamasspamouss/5-3-5p4-UP/releases",
       "videoUri": "{BASE_URL}/video.mp4",
       "httpRequestTimeout": 10000,
