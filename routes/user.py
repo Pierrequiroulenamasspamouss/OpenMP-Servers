@@ -66,7 +66,8 @@ def login():
         data = {}
     
     print(f"[LOGIN] Raw Request Data: {request.data.decode('utf-8', errors='ignore')}")
-    uid_str = data.get('userId', data.get('UserID', '1000000000'))
+    from utils.db import primary_uid
+    uid_str = primary_uid(data.get('userId', data.get('UserID', '1000000000'))) or '1000000000'
     
     # Check if this user already has an entry in the database
     is_new = not player_exists(uid_str)
@@ -235,8 +236,9 @@ def link_identity(user_id):
         if user_id in pending_discord_logins:
             del pending_discord_logins[user_id]
     
+    from utils.db import primary_uid
     return jsonify({
-        "userId": user_id,
+        "userId": primary_uid(user_id),
         "externalId": data.get('externalId', 'mock_external_id'),
         "type": identity_type,
         "id": data.get('externalId', 'mock_external_id')
@@ -299,10 +301,10 @@ def relink_identity_forward(user_id, anon_id):
     
     conn.close()
     
-    # Return UserIdentity so the client can reload with the new user
-    # We return conflict_master as the userId so the game reloads with a single valid UID
+    # Return UserIdentity so the client can reload with a single valid UID (first UID only)
+    from utils.db import primary_uid
     return jsonify({
-        "userId": conflict_master,
+        "userId": primary_uid(conflict_master),
         "externalId": external_id,
         "type": identity_type,
         "id": external_id
@@ -360,8 +362,9 @@ def relink_identity_reverse(user_id, anon_id):
         del pending_discord_logins[user_id]
     
     # Just return success so the client knows to keep the current session.
+    from utils.db import primary_uid
     return jsonify({
-        "userId": user_id,
+        "userId": primary_uid(user_id),
         "externalId": external_id,
         "type": identity_type,
         "id": external_id
@@ -404,7 +407,8 @@ def unlink_discord(user_id):
     conn.commit()
     conn.close()
     
-    return jsonify({"success": True, "userId": str(user_id)})
+    from utils.db import primary_uid
+    return jsonify({"success": True, "userId": primary_uid(user_id)})
 
 @user_bp.route('/token', methods=['POST'])
 def get_dcn_token():

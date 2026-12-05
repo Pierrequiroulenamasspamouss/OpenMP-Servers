@@ -206,6 +206,13 @@ def init_db():
         except Exception as e:
             print(f"[DB BACKUP] Initial backup check error: {e}", flush=True)
 
+def primary_uid(uid_str):
+    """Returns only the first UID from a potentially comma-separated UID string."""
+    if not uid_str:
+        return ""
+    return str(uid_str).split(",")[0].strip()
+
+
 def resolve_master_uid(user_id, conn=None):
     """
     Finds the exact 'uid' string (might be a comma-separated list) 
@@ -219,13 +226,22 @@ def resolve_master_uid(user_id, conn=None):
         conn = get_db_connection()
         local_conn = True
         
-    user_id_str = str(user_id)
+    user_id_str = str(user_id).strip()
     
     # 1. Exact match
     row = conn.execute("SELECT uid FROM players WHERE uid = ?", (user_id_str,)).fetchone()
     if row:
         if local_conn: conn.close()
         return row['uid']
+
+    # 2. If client sent a comma-separated UID list, use its first UID
+    first_uid = primary_uid(user_id_str)
+    if first_uid and first_uid != user_id_str:
+        row = conn.execute("SELECT uid FROM players WHERE uid = ?", (first_uid,)).fetchone()
+        if row:
+            if local_conn: conn.close()
+            return row['uid']
+        user_id_str = first_uid
         
     # 3. Check social identity columns for uids list (consolidated accounts)
     for col in ['DISCORD', 'FACEBOOK', 'GOOGLE_PLAY']:
@@ -838,8 +854,10 @@ def get_player_data(user_id):
         else:
             data[key] = val
             
-    # CRITICAL: Return the specific ID the client expects
-    data['ID'] = str(user_id)
+    # CRITICAL: Return a single numeric ID the client expects (never comma-separated)
+    clean_uid = primary_uid(user_id) or primary_uid(record_uid)
+    data['ID'] = clean_uid
+    data['uid'] = clean_uid
     # Ensure pendingTransactions is always empty so clients are never locked by stale store transactions
     data['pendingTransactions'] = []
     return data

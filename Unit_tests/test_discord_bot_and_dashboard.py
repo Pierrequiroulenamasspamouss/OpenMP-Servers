@@ -293,6 +293,40 @@ class TestDiscordBotAndDashboard(BaseServerTestCase):
         )
         self.assertEqual(l3.status_code, 200)
 
+    def test_consolidated_uid_returns_only_first_uid_to_client(self):
+        self.create_dummy_player(uid="1066557658", name="MultiPlayer", level=10)
+        self.create_dummy_player(uid="9999999999", name="Anon", level=1)
+        conn = db_utils.get_db_connection()
+        conn.execute(
+            "UPDATE players SET uid = '1066557658, 1795443141, 2712230254', ID = '1066557658, 1795443141, 2712230254', DISCORD = ? WHERE uid = '1066557658'",
+            (json.dumps({"id": "123456", "uids": ["1066557658", "1795443141", "2712230254"]}),),
+        )
+        conn.commit()
+        conn.close()
+
+        # 1. Forward relink must return only the first UID, not the comma-separated list
+        rel = self.client.post(
+            "/rest/v2/user/9999999999/identity/anon1",
+            json={"toUserId": "1066557658", "identityType": "discord", "externalId": "123456"},
+        )
+        self.assertEqual(rel.status_code, 200)
+        self.assertEqual(rel.get_json()["userId"], "1066557658")
+
+        # 2. Login even if client sends comma-separated userId must normalize to first UID
+        login_resp = self.client.post(
+            "/rest/user/login",
+            json={"userId": "1066557658, 1795443141, 2712230254"},
+        )
+        self.assertEqual(login_resp.status_code, 200)
+        self.assertEqual(login_resp.get_json()["userId"], "1066557658")
+
+        # 3. Gamestate even if requested with comma-separated UID must return clean single ID
+        gs = self.client.get("/rest/gamestate/1066557658,%201795443141,%202712230254")
+        self.assertEqual(gs.status_code, 200)
+        gs_json = gs.get_json()
+        self.assertEqual(gs_json["ID"], "1066557658")
+        self.assertEqual(gs_json["uid"], "1066557658")
+
 
 if __name__ == "__main__":
     unittest.main()
