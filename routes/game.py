@@ -327,21 +327,33 @@ def get_leaderboard():
     Response format: { UID: { Level: X, TimePlayed: Y, Name: Z }, ... }
     Caches the result in leaderboard.json
     """
-    from utils.db import LEADERBOARD_JSON_PATH, init_db, get_db_connection
+    from utils.db import LEADERBOARD_JSON_PATH, init_db, get_db_connection, _parse_inventory_stats
 
     try:
         init_db() # Ensure DB exists
         conn = get_db_connection()
-        players = conn.execute('''
-            SELECT uid, PlayerLevel as level, xp, Time_played as playtime, name 
-            FROM players 
-            ORDER BY PlayerLevel DESC, xp DESC 
-            LIMIT 10
+        rows = conn.execute('''
+            SELECT uid, PlayerLevel, xp, Time_played as playtime, name, inventory
+            FROM players
         ''').fetchall()
         conn.close()
-        
+
+        ranked = []
+        for p in rows:
+            _, _, _, _, inv_level, inv_xp = _parse_inventory_stats(p['inventory'])
+            lvl = inv_level if inv_level > 0 else int(p['PlayerLevel'] or 1)
+            pxp = inv_xp if inv_xp > 0 else int(p['xp'] or 0)
+            ranked.append({
+                "uid": p['uid'],
+                "level": lvl,
+                "xp": pxp,
+                "playtime": p['playtime'] or 0,
+                "name": p['name']
+            })
+        ranked.sort(key=lambda x: (x["level"], x["xp"], x["playtime"]), reverse=True)
+
         leaderboard = {}
-        for p in players:
+        for p in ranked[:10]:
             leaderboard[p['uid']] = {
                 "Level": p['level'],
                 "time played": p['playtime'],

@@ -434,9 +434,10 @@ def admin_players():
     if not require_admin():
         return jsonify({"error": "Unauthorized"}), 401
         
+    from utils.db import _parse_inventory_stats
     conn = get_db_connection()
     rows = conn.execute('''
-        SELECT uid, name, PlayerLevel, xp, Time_played, discord_username, discord_avatar, last_updated 
+        SELECT uid, name, PlayerLevel, xp, Time_played, discord_username, discord_avatar, last_updated, inventory
         FROM players
         ORDER BY last_updated DESC
     ''').fetchall()
@@ -444,11 +445,12 @@ def admin_players():
     
     players = []
     for r in rows:
+        _, _, _, _, inv_level, inv_xp = _parse_inventory_stats(r["inventory"])
         players.append({
             "uid": r["uid"],
             "name": r["name"] or "Player",
-            "level": r["PlayerLevel"] or 0,
-            "xp": r["xp"] or 0,
+            "level": inv_level if inv_level > 0 else (r["PlayerLevel"] or 1),
+            "xp": inv_xp if inv_xp > 0 else (r["xp"] or 0),
             "playtime": r["Time_played"] or 0,
             "discord_username": r["discord_username"] or "",
             "discord_avatar": r["discord_avatar"] or "",

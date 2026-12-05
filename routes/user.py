@@ -434,8 +434,8 @@ def get_dcn_token():
 # --- DISCORD LIVE LOGIN ---
 def get_discord_config():
     return {
-        'DISCORD_CLIENT_ID': os.getenv('DISCORD_CLIENT_ID', '1484015777005834371'),
-        'DISCORD_CLIENT_SECRET': os.getenv('DISCORD_CLIENT_SECRET', 'kMhJtKt-PEsAnlEp5-kVBlEtDRvDWRzB'),
+        'DISCORD_CLIENT_ID': os.getenv('DISCORD_CLIENT_ID', '1576400682637066250'),
+        'DISCORD_CLIENT_SECRET': os.getenv('DISCORD_CLIENT_SECRET', ''),
         'DISCORD_REDIRECT_URI': os.getenv('DISCORD_REDIRECT_URI', 'http://localhost:44733/auth/discord/callback'),
         'DISCORD_REDIRECT_URI_public': os.getenv('DISCORD_REDIRECT_URI_public', 'http://bluebridge.homeonthewater.com:44733/auth/discord/callback')
     }

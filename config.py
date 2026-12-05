@@ -17,7 +17,7 @@ env_file = os.path.join(os.path.dirname(__file__), ".env")
 load_env(env_file)
 
 class Config:
-    SERVER_VERSION = os.getenv("SERVER_VERSION", "0.0.7")
+    SERVER_VERSION = os.getenv("SERVER_VERSION", "0.0.8")
     PORT_MAIN = int(os.getenv("PORT_MAIN", 44733))
     PORT_SECONDARY = int(os.getenv("PORT_SECONDARY", 44732))
     HOST = os.getenv("HOST", "0.0.0.0")

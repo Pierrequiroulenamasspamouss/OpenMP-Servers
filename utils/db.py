@@ -698,15 +698,20 @@ def update_player_in_db(user_id, player_data):
                 xp = item.get('Quantity', 0)
                 break
     
-    level = 0
-    try:
-        if os.path.exists(DEFINITIONS_PATH):
-            with open(DEFINITIONS_PATH, 'r') as f:
-                defs = json.load(f)
-                xp_needed_list = defs.get('levelXPTable', {}).get('xpNeededList', [])
-                level = get_level_from_xp(xp, xp_needed_list)
-    except:
-        pass
+    _, _, _, _, inv_level, inv_xp = _parse_inventory_stats(player_data.get('inventory'))
+    if inv_xp > 0:
+        xp = inv_xp
+
+    level = inv_level if inv_level > 0 else 0
+    if level <= 0:
+        try:
+            if os.path.exists(DEFINITIONS_PATH):
+                with open(DEFINITIONS_PATH, 'r') as f:
+                    defs = json.load(f)
+                    xp_needed_list = defs.get('levelXPTable', {}).get('xpNeededList', [])
+                    level = get_level_from_xp(xp, xp_needed_list)
+        except:
+            pass
 
     conn = get_db_connection()
     row_data = conn.execute('SELECT * FROM players WHERE uid = ?', (record_uid,)).fetchone()
@@ -1236,19 +1241,21 @@ def start_backup_scheduler(check_interval_seconds=3600, backup_interval_seconds=
 # --- DISCORD BOT & DASHBOARD HELPERS ---
 
 def _parse_inventory_stats(inv_raw):
-    """Extracts sand_dollars, doubloons, expansions_unlocked, and item_count from inventory JSON."""
+    """Extracts (sand_dollars, doubloons, expansions_unlocked, item_count, inv_level, inv_xp) from inventory JSON."""
     sand_dollars = 0
     doubloons = 0
     expansions_unlocked = 0
     item_count = 0
+    inv_level = 0
+    inv_xp = 0
 
     if not inv_raw:
-        return sand_dollars, doubloons, expansions_unlocked, item_count
+        return sand_dollars, doubloons, expansions_unlocked, item_count, inv_level, inv_xp
 
     try:
         inv = json.loads(inv_raw) if isinstance(inv_raw, str) else inv_raw
     except Exception:
-        return sand_dollars, doubloons, expansions_unlocked, item_count
+        return sand_dollars, doubloons, expansions_unlocked, item_count, inv_level, inv_xp
 
     if isinstance(inv, list):
         item_count = len(inv)
@@ -1260,6 +1267,10 @@ def _parse_inventory_stats(inv_raw):
                 sand_dollars = int(item.get("Quantity", 0) or 0)
             elif d_id == 1:
                 doubloons = int(item.get("Quantity", 0) or 0)
+            elif d_id == 2:
+                inv_xp = int(item.get("Quantity", 0) or 0)
+            elif d_id == 3:
+                inv_level = int(item.get("Quantity", 0) or 0)
             purchased_exp = item.get("PurchasedExpansions")
             if isinstance(purchased_exp, list):
                 expansions_unlocked = max(expansions_unlocked, len(purchased_exp))
@@ -1267,8 +1278,10 @@ def _parse_inventory_stats(inv_raw):
         item_count = len(inv)
         sand_dollars = int(inv.get("0", 0) or 0)
         doubloons = int(inv.get("1", 0) or 0)
+        inv_xp = int(inv.get("2", 0) or 0)
+        inv_level = int(inv.get("3", 0) or 0)
 
-    return sand_dollars, doubloons, expansions_unlocked, item_count
+    return sand_dollars, doubloons, expansions_unlocked, item_count, inv_level, inv_xp
 
 
 def _extract_discord_info(row_dict):
@@ -1299,7 +1312,7 @@ def get_player_island_stats(user_id):
         return None
 
     r = dict(row)
-    sand_dollars, doubloons, expansions_unlocked, item_count = _parse_inventory_stats(r.get("inventory"))
+    sand_dollars, doubloons, expansions_unlocked, item_count, inv_level, inv_xp = _parse_inventory_stats(r.get("inventory"))
 
     unlocks_count = 0
     try:
@@ -1314,8 +1327,8 @@ def get_player_island_stats(user_id):
     return {
         "uid": r["uid"],
         "name": r.get("custom_name") or r.get("name") or r.get("discord_username") or "Player",
-        "level": int(r.get("PlayerLevel") or 1),
-        "xp": int(r.get("xp") or 0),
+        "level": inv_level if inv_level > 0 else int(r.get("PlayerLevel") or 1),
+        "xp": inv_xp if inv_xp > 0 else int(r.get("xp") or 0),
         "sand_dollars": sand_dollars,
         "doubloons": doubloons,
         "playtime": int(r.get("Time_played") or r.get("totalAccumulatedGameplayDuration") or 0),
@@ -1349,17 +1362,16 @@ def search_islands(level_min=None, level_max=None, sand_dollars=None, doubloons=
 
     for row in rows:
         r = dict(row)
-        lvl = int(r.get("PlayerLevel") or 1)
-        if level_min is not None and lvl < level_min:
-            continue
-        if level_max is not None and lvl > level_max:
-            continue
-
         display_name = (r.get("custom_name") or r.get("name") or r.get("discord_username") or "Player")
         if name_q and name_q not in display_name.lower() and name_q not in str(r["uid"]).lower():
             continue
 
-        sand, ban, expansions, item_count = _parse_inventory_stats(r.get("inventory"))
+        sand, ban, expansions, item_count, inv_level, inv_xp = _parse_inventory_stats(r.get("inventory"))
+        lvl = inv_level if inv_level > 0 else int(r.get("PlayerLevel") or 1)
+        if level_min is not None and lvl < level_min:
+            continue
+        if level_max is not None and lvl > level_max:
+            continue
         unlocks_count = 0
         try:
             u_raw = json.loads(r.get("unlocks") or "[]") if isinstance(r.get("unlocks"), str) else (r.get("unlocks") or [])
@@ -1539,7 +1551,7 @@ def get_chat_messages_since_id(last_id=0, limit=50):
     """Returns global chat messages with id > last_id ordered oldest-first for bot bridging."""
     conn = get_db_connection()
     rows = conn.execute('''
-        SELECT c.id, c.user_id, c.message, c.timestamp, p.name as username, p.custom_name, p.PlayerLevel
+        SELECT c.id, c.user_id, c.message, c.timestamp, p.name as username, p.custom_name, p.PlayerLevel, p.inventory
         FROM global_chat c
         LEFT JOIN players p ON c.user_id = p.uid
         WHERE c.id > ?
@@ -1549,11 +1561,12 @@ def get_chat_messages_since_id(last_id=0, limit=50):
     conn.close()
     results = []
     for r in rows:
+        _, _, _, _, inv_level, _ = _parse_inventory_stats(r["inventory"])
         results.append({
             "id": r["id"],
             "userId": r["user_id"],
             "username": r["custom_name"] or r["username"] or f"Minion {str(r['user_id'])[-4:]}",
-            "level": int(r["PlayerLevel"] or 1),
+            "level": inv_level if inv_level > 0 else int(r["PlayerLevel"] or 1),
             "message": r["message"],
             "timestamp": r["timestamp"],
         })
