@@ -95,7 +95,8 @@ def get_definitions(filename):
 
 @game_bp.route('/rest/gamestate/<user_id>', methods=['GET'])
 def get_gamestate(user_id):
-    from utils.db import get_player_data, get_uid_by_discord_id
+    from utils.db import get_player_data, get_uid_by_discord_id, refresh_device_session
+    refresh_device_session(user_id)
     
     print(f"[GAME] LOADING PROFILE for user {user_id}")
     
@@ -292,6 +293,8 @@ def save_gamestate(user_id):
             # Clear pending transactions so stuck client purchases are not persisted
             player_data["pendingTransactions"] = []
             update_player_in_db(user_id, player_data)
+            from utils.db import refresh_device_session
+            refresh_device_session(user_id)
         except Exception as e:
             print(f"[GAME] ERROR UPDATING DATABASE: {e}")
             raise
@@ -303,7 +306,18 @@ def save_gamestate(user_id):
 
 @game_bp.route('/ping', methods=['GET'])
 def ping():
-    return jsonify({"status": "ok", "message": "Game blueprint is active"})
+    return jsonify({"status": "ok", "version": Config.SERVER_VERSION, "message": "Game blueprint is active"})
+
+@game_bp.route('/api/version', methods=['GET'])
+def get_version():
+    cfg = Config.get_dynamic_server_config(Config.SERVER_VERSION)
+    any_cfg = cfg.get("allConfigs", {}).get("anyDeviceType", {})
+    return jsonify({
+        "version": Config.SERVER_VERSION,
+        "latestVersion": any_cfg.get("latestVersion", Config.SERVER_VERSION),
+        "updateUrl": any_cfg.get("updateUrl", ""),
+        "isPublic": Config.IS_PUBLIC,
+    })
 
 @game_bp.route('/api/leaderboard', methods=['GET'])
 @game_bp.route('/api/leaderboard/', methods=['GET'])
@@ -590,3 +604,39 @@ def get_tse_teams(event_id):
 @game_bp.route('/join/<int:team_id>', methods=['GET'])
 def join_team_web(team_id):
     return render_template('join_team.html', team_id=team_id)
+
+
+@game_bp.route('/rest/tse/event/<int:event_id>/team/<int:team_id>/user/<user_id>/party_request', methods=['POST'])
+def create_party_request_route(event_id, team_id, user_id):
+    from utils.db import create_tse_party_request
+    data = request.get_json(force=True, silent=True) or {}
+    message = (data.get('message') or request.args.get('message') or '').strip()[:200]
+
+    if not team_id:
+        team, _ = get_tse_team_for_user(event_id, user_id)
+        if not team:
+            team, _ = create_tse_team_for_user(event_id, user_id)
+        team_id = team['id']
+
+    req_id, created = create_tse_party_request(event_id, team_id, user_id, message)
+    team = get_tse_team_by_id(team_id)
+    return jsonify({
+        "success": True,
+        "created": created,
+        "requestId": req_id,
+        "eventId": event_id,
+        "teamId": team_id,
+        "team": team,
+    })
+
+
+@game_bp.route('/rest/tse/party_requests', methods=['GET'])
+def list_party_requests_route():
+    from utils.db import get_open_tse_party_requests
+    reqs = get_open_tse_party_requests()
+    enriched = []
+    for r in reqs:
+        team = get_tse_team_by_id(r['team_id'])
+        r['memberCount'] = len(team['members']) if team else 0
+        enriched.append(r)
+    return jsonify({"requests": enriched})

@@ -137,6 +137,20 @@ def init_db():
             timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     ''')
+    conn.execute('''
+        CREATE TABLE IF NOT EXISTS tse_party_requests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_id INTEGER NOT NULL,
+            team_id INTEGER NOT NULL,
+            host_uid TEXT NOT NULL,
+            host_name TEXT DEFAULT '',
+            message TEXT DEFAULT '',
+            discord_message_id TEXT DEFAULT '',
+            status TEXT DEFAULT 'open',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (team_id) REFERENCES tse_teams(team_id)
+        )
+    ''')
     conn.commit()
     
     # Try to add columns for existing databases
@@ -145,11 +159,11 @@ def init_db():
     except sqlite3.OperationalError:
         pass
     try:
-        conn.execute("ALTER TABLE players ADD COLUM N custom_avatar TEXT")
+        conn.execute("ALTER TABLE players ADD COLUMN custom_avatar TEXT")
     except sqlite3.OperationalError:    
         pass    
     try:    
-        conn.execute("ALTER TABLE players ADD COLUM N custom_name TEXT")
+        conn.execute("ALTER TABLE players ADD COLUMN custom_name TEXT")
     except sqlite3.OperationalError:
         pass
     try:
@@ -162,6 +176,22 @@ def init_db():
         pass
     try:
         conn.execute("ALTER TABLE players ADD COLUMN holiday_offer_active INTEGER DEFAULT 0")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        conn.execute("ALTER TABLE players ADD COLUMN devices TEXT DEFAULT '[]'")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        conn.execute("ALTER TABLE players ADD COLUMN active_device_key TEXT DEFAULT ''")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        conn.execute("ALTER TABLE players ADD COLUMN active_session_ts INTEGER DEFAULT 0")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        conn.execute("ALTER TABLE players ADD COLUMN active_session_info TEXT DEFAULT ''")
     except sqlite3.OperationalError:
         pass
         
@@ -511,6 +541,9 @@ def join_tse_team(team_id, user_id):
         conn.execute('INSERT INTO tse_members (team_id, user_id) VALUES (?, ?)', (team_id, str(user_id)))
         # Also remove any invitations for this user to this team
         conn.execute('DELETE FROM tse_invitations WHERE team_id = ? AND invitee_uid = ?', (team_id, str(user_id)))
+        new_count = conn.execute('SELECT COUNT(*) FROM tse_members WHERE team_id = ?', (team_id,)).fetchone()[0]
+        if new_count >= 4:
+            conn.execute("UPDATE tse_party_requests SET status = 'full' WHERE team_id = ? AND status = 'open'", (team_id,))
         conn.commit()
     except sqlite3.IntegrityError:
         pass # Already a member
@@ -1181,6 +1214,789 @@ def start_backup_scheduler(check_interval_seconds=3600, backup_interval_seconds=
     t = threading.Thread(target=_scheduler_loop, daemon=True, name="DBRollingBackupScheduler")
     t.start()
     print("[DB BACKUP] Rolling backup scheduler started (interval check: %ds)" % check_interval_seconds, flush=True)
+
+# --- DISCORD BOT & DASHBOARD HELPERS ---
+
+def _parse_inventory_stats(inv_raw):
+    """Extracts sand_dollars, doubloons, expansions_unlocked, and item_count from inventory JSON."""
+    sand_dollars = 0
+    doubloons = 0
+    expansions_unlocked = 0
+    item_count = 0
+
+    if not inv_raw:
+        return sand_dollars, doubloons, expansions_unlocked, item_count
+
+    try:
+        inv = json.loads(inv_raw) if isinstance(inv_raw, str) else inv_raw
+    except Exception:
+        return sand_dollars, doubloons, expansions_unlocked, item_count
+
+    if isinstance(inv, list):
+        item_count = len(inv)
+        for item in inv:
+            if not isinstance(item, dict):
+                continue
+            d_id = item.get("Definition")
+            if d_id == 0:
+                sand_dollars = int(item.get("Quantity", 0) or 0)
+            elif d_id == 1:
+                doubloons = int(item.get("Quantity", 0) or 0)
+            purchased_exp = item.get("PurchasedExpansions")
+            if isinstance(purchased_exp, list):
+                expansions_unlocked = max(expansions_unlocked, len(purchased_exp))
+    elif isinstance(inv, dict):
+        item_count = len(inv)
+        sand_dollars = int(inv.get("0", 0) or 0)
+        doubloons = int(inv.get("1", 0) or 0)
+
+    return sand_dollars, doubloons, expansions_unlocked, item_count
+
+
+def _extract_discord_info(row_dict):
+    """Extracts (discord_id, discord_username, discord_avatar) from a player DB row."""
+    discord_id = ""
+    raw_discord = row_dict.get("DISCORD")
+    if raw_discord:
+        try:
+            d = json.loads(raw_discord) if isinstance(raw_discord, str) else raw_discord
+            if isinstance(d, dict):
+                discord_id = str(d.get("id") or "")
+        except Exception:
+            pass
+    return (
+        discord_id,
+        row_dict.get("discord_username") or "",
+        row_dict.get("discord_avatar") or "",
+    )
+
+
+def get_player_island_stats(user_id):
+    """Returns structured island statistics for a given UID (resolving consolidated/master UIDs)."""
+    conn = get_db_connection()
+    master_uid = resolve_master_uid(user_id, conn) or str(user_id)
+    row = conn.execute("SELECT * FROM players WHERE uid = ?", (master_uid,)).fetchone()
+    conn.close()
+    if not row:
+        return None
+
+    r = dict(row)
+    sand_dollars, doubloons, expansions_unlocked, item_count = _parse_inventory_stats(r.get("inventory"))
+
+    unlocks_count = 0
+    try:
+        u_raw = json.loads(r.get("unlocks") or "[]") if isinstance(r.get("unlocks"), str) else (r.get("unlocks") or [])
+        if isinstance(u_raw, list):
+            unlocks_count = len(u_raw)
+    except Exception:
+        pass
+
+    discord_id, discord_username, discord_avatar = _extract_discord_info(r)
+
+    return {
+        "uid": r["uid"],
+        "name": r.get("custom_name") or r.get("name") or r.get("discord_username") or "Player",
+        "level": int(r.get("PlayerLevel") or 1),
+        "xp": int(r.get("xp") or 0),
+        "sand_dollars": sand_dollars,
+        "doubloons": doubloons,
+        "playtime": int(r.get("Time_played") or r.get("totalAccumulatedGameplayDuration") or 0),
+        "completed_orders": int(r.get("completedOrders") or 0),
+        "completed_quests": int(r.get("completedQuestsTotal") or 0),
+        "expansions_unlocked": expansions_unlocked,
+        "unlocks_count": unlocks_count,
+        "item_count": item_count,
+        "discord_id": discord_id,
+        "discord_username": discord_username,
+        "discord_avatar": discord_avatar,
+        "has_password": bool(r.get("password")),
+        "christmas_event_active": bool(r.get("christmas_event_active")),
+        "limited_buildings_unlocked": bool(r.get("limited_buildings_unlocked")),
+        "last_updated": r.get("last_updated") or "",
+        "devices": _parse_devices_list(r.get("devices")),
+    }
+
+
+def search_islands(level_min=None, level_max=None, sand_dollars=None, doubloons=None, slots=None, name=None, orders=None, limit=10):
+    """
+    Searches player islands by approximate criteria to help players recover lost saves.
+    Returns a sorted list of matching island stat dicts with a `score` field.
+    """
+    conn = get_db_connection()
+    rows = conn.execute("SELECT * FROM players ORDER BY last_updated DESC").fetchall()
+    conn.close()
+
+    matches = []
+    name_q = name.strip().lower() if name else None
+
+    for row in rows:
+        r = dict(row)
+        lvl = int(r.get("PlayerLevel") or 1)
+        if level_min is not None and lvl < level_min:
+            continue
+        if level_max is not None and lvl > level_max:
+            continue
+
+        display_name = (r.get("custom_name") or r.get("name") or r.get("discord_username") or "Player")
+        if name_q and name_q not in display_name.lower() and name_q not in str(r["uid"]).lower():
+            continue
+
+        sand, ban, expansions, item_count = _parse_inventory_stats(r.get("inventory"))
+        unlocks_count = 0
+        try:
+            u_raw = json.loads(r.get("unlocks") or "[]") if isinstance(r.get("unlocks"), str) else (r.get("unlocks") or [])
+            if isinstance(u_raw, list):
+                unlocks_count = len(u_raw)
+        except Exception:
+            pass
+
+        comp_orders = int(r.get("completedOrders") or 0)
+
+        # Tolerance filters + closeness scoring (lower distance = better match)
+        distance = 0.0
+        if sand_dollars is not None:
+            tol = max(2500, sand_dollars * 0.4)
+            diff = abs(sand - sand_dollars)
+            if diff > tol:
+                continue
+            distance += diff / max(1.0, sand_dollars)
+
+        if doubloons is not None:
+            tol = max(20, doubloons * 0.4)
+            diff = abs(ban - doubloons)
+            if diff > tol:
+                continue
+            distance += diff / max(1.0, doubloons)
+
+        if slots is not None:
+            # Allow matching either purchased land expansions or unlocked slots within +-2
+            diff = min(abs(expansions - slots), abs(unlocks_count - slots))
+            if diff > 3:
+                continue
+            distance += diff * 0.25
+
+        if orders is not None:
+            tol = max(10, orders * 0.4)
+            diff = abs(comp_orders - orders)
+            if diff > tol:
+                continue
+            distance += diff / max(1.0, orders)
+
+        discord_id, discord_username, _ = _extract_discord_info(r)
+        matches.append({
+            "uid": r["uid"],
+            "name": display_name,
+            "level": lvl,
+            "xp": int(r.get("xp") or 0),
+            "sand_dollars": sand,
+            "doubloons": ban,
+            "expansions_unlocked": expansions,
+            "unlocks_count": unlocks_count,
+            "completed_orders": comp_orders,
+            "playtime": int(r.get("Time_played") or r.get("totalAccumulatedGameplayDuration") or 0),
+            "discord_linked": bool(discord_id),
+            "discord_username": discord_username,
+            "last_updated": r.get("last_updated") or "",
+            "_distance": distance,
+        })
+
+    matches.sort(key=lambda m: (m["_distance"], -m["playtime"]))
+    for m in matches:
+        m.pop("_distance", None)
+    return matches[:limit]
+
+
+def link_discord_direct(user_id, discord_id, discord_username="", discord_avatar="", force=False):
+    """
+    Safely links a Discord account to an existing player save without duplicating rows or UIDs.
+    Returns (success: bool, status_code: str, info: dict).
+    status_code is one of:
+      - 'linked'
+      - 'already_linked_same'
+      - 'discord_used_elsewhere' (info['conflict_uid'])
+      - 'player_has_other_discord' (info['existing_discord_id'])
+      - 'player_not_found'
+    """
+    discord_id = str(discord_id).strip()
+    conn = get_db_connection()
+    master_uid = resolve_master_uid(user_id, conn)
+    if not master_uid:
+        conn.close()
+        return False, "player_not_found", {}
+
+    # 1. Check if this Discord ID is already linked to any player
+    existing_uid = None
+    for col in ['DISCORD', 'FACEBOOK', 'GOOGLE_PLAY']:
+        row = conn.execute(f"SELECT uid FROM players WHERE {col} LIKE ?", (f'%"id": "{discord_id}"%',)).fetchone()
+        if row:
+            existing_uid = row['uid']
+            break
+
+    if existing_uid:
+        if existing_uid == master_uid:
+            # Refresh username/avatar cleanly without duplicating
+            row = conn.execute("SELECT DISCORD FROM players WHERE uid = ?", (master_uid,)).fetchone()
+            try:
+                d_obj = json.loads(row['DISCORD']) if row and row['DISCORD'] else {}
+            except Exception:
+                d_obj = {}
+            uids = sorted(list(set([str(u).strip() for u in (d_obj.get('uids') or [master_uid]) if str(u).strip()])))
+            d_obj['id'] = discord_id
+            d_obj['uids'] = uids
+            if discord_username:
+                d_obj['username'] = discord_username
+            if discord_avatar:
+                d_obj['avatar'] = discord_avatar
+            conn.execute(
+                "UPDATE players SET DISCORD = ?, discord_username = COALESCE(NULLIF(?, ''), discord_username), discord_avatar = COALESCE(NULLIF(?, ''), discord_avatar), last_updated = CURRENT_TIMESTAMP WHERE uid = ?",
+                (json.dumps(d_obj), discord_username, discord_avatar, master_uid)
+            )
+            conn.commit()
+            conn.close()
+            return True, "already_linked_same", {"uid": master_uid}
+        elif not force:
+            conn.close()
+            return False, "discord_used_elsewhere", {"conflict_uid": existing_uid}
+        else:
+            # Force move: unlink from old save first
+            conn.execute(
+                "UPDATE players SET DISCORD = '', discord_username = '', discord_avatar = '', last_updated = CURRENT_TIMESTAMP WHERE uid = ?",
+                (existing_uid,)
+            )
+
+    # 2. Check if target player already has a different Discord linked
+    row = conn.execute("SELECT DISCORD, name, custom_name FROM players WHERE uid = ?", (master_uid,)).fetchone()
+    if row and row['DISCORD']:
+        try:
+            curr_d = json.loads(row['DISCORD'])
+            curr_did = str(curr_d.get('id') or '')
+            if curr_did and curr_did != discord_id and not force:
+                conn.close()
+                return False, "player_has_other_discord", {"existing_discord_id": curr_did}
+        except Exception:
+            pass
+
+    # 3. Perform clean link
+    uids = sorted(list(set([u.strip() for u in master_uid.split(',') if u.strip()])))
+    discord_payload = {
+        "id": discord_id,
+        "uids": uids,
+    }
+    if discord_username:
+        discord_payload["username"] = discord_username
+    if discord_avatar:
+        discord_payload["avatar"] = discord_avatar
+
+    conn.execute(
+        "UPDATE players SET DISCORD = ?, discord_username = ?, discord_avatar = ?, last_updated = CURRENT_TIMESTAMP WHERE uid = ?",
+        (json.dumps(discord_payload), discord_username, discord_avatar, master_uid)
+    )
+
+    if row and (not row['name'] or row['name'] in MINION_NAMES) and discord_username and not row['custom_name']:
+        conn.execute("UPDATE players SET name = ? WHERE uid = ?", (discord_username, master_uid))
+
+    conn.commit()
+    conn.close()
+    return True, "linked", {"uid": master_uid}
+
+
+def unlink_discord_account(user_id):
+    """Unlinks Discord from a player row cleanly."""
+    conn = get_db_connection()
+    master_uid = resolve_master_uid(user_id, conn) or str(user_id)
+    row = conn.execute("SELECT uid FROM players WHERE uid = ?", (master_uid,)).fetchone()
+    if not row:
+        conn.close()
+        return False
+    conn.execute(
+        "UPDATE players SET DISCORD = '', discord_username = '', discord_avatar = '', last_updated = CURRENT_TIMESTAMP WHERE uid = ?",
+        (master_uid,)
+    )
+    conn.commit()
+    conn.close()
+    return True
+
+
+def get_chat_messages_since_id(last_id=0, limit=50):
+    """Returns global chat messages with id > last_id ordered oldest-first for bot bridging."""
+    conn = get_db_connection()
+    rows = conn.execute('''
+        SELECT c.id, c.user_id, c.message, c.timestamp, p.name as username, p.custom_name, p.PlayerLevel
+        FROM global_chat c
+        LEFT JOIN players p ON c.user_id = p.uid
+        WHERE c.id > ?
+        ORDER BY c.id ASC
+        LIMIT ?
+    ''', (last_id, limit)).fetchall()
+    conn.close()
+    results = []
+    for r in rows:
+        results.append({
+            "id": r["id"],
+            "userId": r["user_id"],
+            "username": r["custom_name"] or r["username"] or f"Minion {str(r['user_id'])[-4:]}",
+            "level": int(r["PlayerLevel"] or 1),
+            "message": r["message"],
+            "timestamp": r["timestamp"],
+        })
+    return results
+
+
+def get_max_chat_id():
+    conn = get_db_connection()
+    row = conn.execute("SELECT COALESCE(MAX(id), 0) as max_id FROM global_chat").fetchone()
+    conn.close()
+    return int(row["max_id"] or 0)
+
+
+def create_tse_party_request(event_id, team_id, host_uid, message=""):
+    """Creates a public TSE party request so Discord players can join."""
+    conn = get_db_connection()
+    master_uid = resolve_master_uid(host_uid, conn) or str(host_uid)
+    p_row = conn.execute("SELECT name, custom_name, discord_username FROM players WHERE uid = ?", (master_uid,)).fetchone()
+    host_name = (p_row["custom_name"] or p_row["name"] or p_row["discord_username"]) if p_row else f"Player {str(host_uid)[-4:]}"
+
+    # Avoid duplicate open requests for the same team_id
+    existing = conn.execute(
+        "SELECT id FROM tse_party_requests WHERE team_id = ? AND status = 'open'",
+        (team_id,)
+    ).fetchone()
+    if existing:
+        conn.close()
+        return existing["id"], False
+
+    cur = conn.execute(
+        "INSERT INTO tse_party_requests (event_id, team_id, host_uid, host_name, message, status) VALUES (?, ?, ?, ?, ?, 'open')",
+        (event_id, team_id, str(host_uid), host_name, message or "")
+    )
+    req_id = cur.lastrowid
+    conn.commit()
+    conn.close()
+    return req_id, True
+
+
+def get_open_tse_party_requests():
+    conn = get_db_connection()
+    rows = conn.execute(
+        "SELECT * FROM tse_party_requests WHERE status = 'open' ORDER BY created_at DESC"
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def get_pending_discord_party_requests():
+    conn = get_db_connection()
+    rows = conn.execute(
+        "SELECT * FROM tse_party_requests WHERE status = 'open' AND (discord_message_id IS NULL OR discord_message_id = '') ORDER BY id ASC"
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def mark_tse_party_discord_posted(request_id, discord_message_id):
+    conn = get_db_connection()
+    conn.execute(
+        "UPDATE tse_party_requests SET discord_message_id = ? WHERE id = ?",
+        (str(discord_message_id), request_id)
+    )
+    conn.commit()
+    conn.close()
+
+
+def _parse_devices_list(raw):
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else raw
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def record_player_device(user_id, device_info: dict):
+    """
+    Records or updates the device a player logged in from on their profile row.
+    Safe against missing columns or missing player rows.
+    """
+    if not user_id or not isinstance(device_info, dict):
+        return False
+
+    conn = get_db_connection()
+    try:
+        master_uid = resolve_master_uid(user_id, conn)
+        if not master_uid:
+            return False
+
+        row = conn.execute("SELECT devices FROM players WHERE uid = ?", (master_uid,)).fetchone()
+        if not row:
+            return False
+
+        devices = _parse_devices_list(row["devices"])
+        now_iso = datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        platform = str(device_info.get("platform") or "Unknown")[:40]
+        model = str(device_info.get("model") or "")[:80]
+        user_agent = str(device_info.get("user_agent") or "")[:180]
+        device_id = str(device_info.get("device_id") or "")[:80]
+        ip = str(device_info.get("ip") or "")[:64]
+        client_version = str(device_info.get("client_version") or "")[:32]
+        uid_used = str(user_id)
+
+        key = device_id or f"{platform}|{model}|{user_agent}|{uid_used}"
+
+        matched = None
+        for entry in devices:
+            if isinstance(entry, dict) and entry.get("key") == key:
+                matched = entry
+                break
+
+        if matched:
+            matched["last_seen"] = now_iso
+            matched["login_count"] = int(matched.get("login_count", 1)) + 1
+            matched["uid_used"] = uid_used
+            if ip:
+                matched["ip"] = ip
+            if client_version:
+                matched["client_version"] = client_version
+        else:
+            devices.append({
+                "key": key,
+                "platform": platform,
+                "model": model,
+                "os_version": str(device_info.get("os_version") or "")[:40],
+                "client_version": client_version,
+                "device_id": device_id,
+                "user_agent": user_agent,
+                "ip": ip,
+                "uid_used": uid_used,
+                "first_seen": now_iso,
+                "last_seen": now_iso,
+                "login_count": 1,
+            })
+
+        # Keep most recent 20 devices
+        devices.sort(key=lambda d: d.get("last_seen", ""), reverse=True)
+        devices = devices[:20]
+
+        conn.execute("UPDATE players SET devices = ? WHERE uid = ?", (json.dumps(devices), master_uid))
+        conn.commit()
+        return True
+    except Exception as e:
+        print(f"[DB] Failed to record device for {user_id}: {e}", flush=True)
+        return False
+    finally:
+        conn.close()
+
+
+def check_and_acquire_device_session(user_id, device_key: str, device_label: str = "", ttl_seconds: int = 600):
+    """
+    Prevents two different devices from logging into the same (or linked/consolidated)
+    account simultaneously. Returns (allowed: bool, active_info: dict | None).
+    """
+    if not user_id or not device_key:
+        return True, None
+
+    conn = get_db_connection()
+    try:
+        master_uid = resolve_master_uid(user_id, conn)
+        if not master_uid:
+            return True, None
+
+        row = conn.execute(
+            "SELECT active_device_key, active_session_ts, active_session_info FROM players WHERE uid = ?",
+            (master_uid,),
+        ).fetchone()
+        if not row:
+            return True, None
+
+        now = int(time.time())
+        curr_key = row["active_device_key"] or ""
+        curr_ts = int(row["active_session_ts"] or 0)
+        curr_info = {}
+        if row["active_session_info"]:
+            try:
+                curr_info = json.loads(row["active_session_info"])
+            except Exception:
+                curr_info = {}
+
+        if curr_key and curr_key != device_key and (now - curr_ts) < ttl_seconds:
+            return False, {
+                "device_key": curr_key,
+                "device": curr_info.get("label", curr_key),
+                "uid_used": curr_info.get("uid_used", ""),
+                "last_seen": curr_ts,
+                "expires_in": ttl_seconds - (now - curr_ts),
+            }
+
+        new_info = json.dumps({"label": device_label or device_key, "uid_used": str(user_id)})
+        conn.execute(
+            "UPDATE players SET active_device_key = ?, active_session_ts = ?, active_session_info = ? WHERE uid = ?",
+            (device_key, now, new_info, master_uid),
+        )
+        conn.commit()
+        return True, None
+    except Exception as e:
+        print(f"[DB] Session lock check error for {user_id}: {e}", flush=True)
+        return True, None
+    finally:
+        conn.close()
+
+
+def refresh_device_session(user_id):
+    """Updates active_session_ts when an already-active player saves/loads gamestate."""
+    if not user_id:
+        return
+    conn = get_db_connection()
+    try:
+        master_uid = resolve_master_uid(user_id, conn)
+        if not master_uid:
+            return
+        row = conn.execute("SELECT active_device_key FROM players WHERE uid = ?", (master_uid,)).fetchone()
+        if row and row["active_device_key"]:
+            conn.execute(
+                "UPDATE players SET active_session_ts = ? WHERE uid = ?",
+                (int(time.time()), master_uid),
+            )
+            conn.commit()
+    except Exception:
+        pass
+    finally:
+        conn.close()
+
+
+def release_device_session(user_id):
+    """Clears the active device session lock on a player's consolidated row."""
+    conn = get_db_connection()
+    try:
+        master_uid = resolve_master_uid(user_id, conn) or str(user_id)
+        conn.execute(
+            "UPDATE players SET active_device_key = '', active_session_ts = 0, active_session_info = '' WHERE uid = ?",
+            (master_uid,),
+        )
+        conn.commit()
+        return True
+    finally:
+        conn.close()
+
+
+def get_discord_account_details(discord_id: str):
+    """
+    Returns details of the single consolidated save row linked to discord_id (if any),
+    including all linked UIDs, device history, and active session lock status.
+    """
+    master_uid = get_uid_by_discord_id(str(discord_id))
+    if not master_uid:
+        return None
+
+    conn = get_db_connection()
+    row = conn.execute("SELECT * FROM players WHERE uid = ?", (master_uid,)).fetchone()
+    conn.close()
+    if not row:
+        return None
+
+    r = dict(row)
+    stats = get_player_island_stats(master_uid)
+    linked_uids = [u.strip() for u in str(master_uid).split(",") if u.strip()]
+    try:
+        d_obj = json.loads(r.get("DISCORD") or "{}")
+        for u in d_obj.get("uids", []):
+            us = str(u).strip()
+            if us and us not in linked_uids:
+                linked_uids.append(us)
+    except Exception:
+        pass
+
+    active_session = None
+    now = int(time.time())
+    if r.get("active_device_key") and (now - int(r.get("active_session_ts") or 0)) < 600:
+        try:
+            info = json.loads(r.get("active_session_info") or "{}")
+        except Exception:
+            info = {}
+        active_session = {
+            "device": info.get("label", r["active_device_key"]),
+            "uid_used": info.get("uid_used", ""),
+            "last_seen": int(r.get("active_session_ts") or 0),
+        }
+
+    return {
+        "master_uid": master_uid,
+        "linked_uids": linked_uids,
+        "stats": stats,
+        "devices": stats["devices"] if stats else [],
+        "active_session": active_session,
+    }
+
+
+def link_uid_to_discord_account(discord_id: str, discord_username: str, discord_avatar: str, target_uid: str, password: str = "", keep_save_of: str = "ask"):
+    """
+    Links an additional UID to a Discord account so all linked UIDs share ONE single
+    players row (one inventory, one progression).
+    keep_save_of: 'ask' | 'existing' | 'new'
+    Returns (ok: bool, status: str, info: dict)
+    """
+    discord_id = str(discord_id).strip()
+    target_uid = str(target_uid).strip()
+    conn = get_db_connection()
+    try:
+        target_master = resolve_master_uid(target_uid, conn)
+        if not target_master:
+            return False, "not_found", {}
+
+        target_row = conn.execute("SELECT * FROM players WHERE uid = ?", (target_master,)).fetchone()
+        if not target_row:
+            return False, "not_found", {}
+
+        # Password check if target save is secured
+        if target_row["password"] and target_row["password"] != (password or ""):
+            return False, "wrong_password", {}
+
+        # Check if target is already linked to a DIFFERENT Discord account
+        if target_row["DISCORD"]:
+            try:
+                td = json.loads(target_row["DISCORD"])
+                td_id = str(td.get("id") or "")
+                if td_id and td_id != discord_id:
+                    return False, "linked_to_other_discord", {}
+            except Exception:
+                pass
+
+        existing_master = get_uid_by_discord_id(discord_id)
+
+        # Case 1: Discord has no linked save yet -> link target_master directly
+        if not existing_master:
+            conn.close()
+            ok, code, info = link_discord_direct(target_master, discord_id, discord_username, discord_avatar, force=False)
+            return ok, ("linked" if ok else code), {"master_uid": info.get("uid", target_master)}
+
+        # Case 2: Target is already part of this Discord's consolidated row
+        if existing_master == target_master:
+            return True, "already_linked", {"master_uid": existing_master}
+
+        # Case 3: Merge target_master into existing_master (one shared save row)
+        existing_row = conn.execute("SELECT * FROM players WHERE uid = ?", (existing_master,)).fetchone()
+        if not existing_row:
+            return False, "not_found", {}
+
+        if keep_save_of == "ask":
+            conn.close()
+            return False, "choose_save", {
+                "existing_stats": get_player_island_stats(existing_master),
+                "new_stats": get_player_island_stats(target_master),
+                "target_uid": target_master,
+            }
+
+        # Build unified UID list
+        all_uids = set()
+        for src in (existing_master, target_master, target_uid):
+            for part in str(src).split(","):
+                p = part.strip()
+                if p:
+                    all_uids.add(p)
+        consolidated_uid = ", ".join(sorted(all_uids))
+
+        # Merge devices lists
+        merged_devices = _parse_devices_list(existing_row["devices"])
+        seen_keys = {d.get("key"): d for d in merged_devices if isinstance(d, dict)}
+        for d in _parse_devices_list(target_row["devices"]):
+            if not isinstance(d, dict):
+                continue
+            k = d.get("key")
+            if k in seen_keys:
+                if d.get("last_seen", "") > seen_keys[k].get("last_seen", ""):
+                    seen_keys[k]["last_seen"] = d["last_seen"]
+                seen_keys[k]["login_count"] = int(seen_keys[k].get("login_count", 1)) + int(d.get("login_count", 1))
+            else:
+                merged_devices.append(d)
+                seen_keys[k] = d
+        merged_devices.sort(key=lambda d: d.get("last_seen", ""), reverse=True)
+        merged_devices = merged_devices[:20]
+
+        discord_payload = {
+            "id": discord_id,
+            "uids": sorted(list(all_uids)),
+            "username": discord_username or existing_row["discord_username"] or "",
+            "avatar": discord_avatar or existing_row["discord_avatar"] or "",
+        }
+
+        if keep_save_of == "new":
+            progress_cols = [
+                "inventory", "unlocks", "purchasedSales", "villainQueue", "triggers",
+                "totalAccumulatedGameplayDuration", "Time_played", "PlayerLevel", "xp",
+                "completedOrders", "completedQuestsTotal", "highestFtueLevel", "targetExpansionID",
+                "christmas_event_active", "limited_buildings_unlocked", "holiday_offer_active",
+            ]
+            set_parts = [f"{col} = ?" for col in progress_cols]
+            vals = [target_row[col] for col in progress_cols]
+        else:
+            set_parts = []
+            vals = []
+
+        set_parts.extend([
+            "uid = ?",
+            "ID = ?",
+            "DISCORD = ?",
+            "discord_username = COALESCE(NULLIF(?, ''), discord_username)",
+            "discord_avatar = COALESCE(NULLIF(?, ''), discord_avatar)",
+            "devices = ?",
+            "lastPlayedTime = 2000000000",
+            "last_updated = CURRENT_TIMESTAMP",
+        ])
+        vals.extend([
+            consolidated_uid,
+            consolidated_uid,
+            json.dumps(discord_payload),
+            discord_username,
+            discord_avatar,
+            json.dumps(merged_devices),
+            existing_master,
+        ])
+
+        conn.execute(f"UPDATE players SET {', '.join(set_parts)} WHERE uid = ?", vals)
+        conn.execute("DELETE FROM players WHERE uid = ?", (target_master,))
+        conn.commit()
+        return True, "merged", {"master_uid": consolidated_uid, "linked_uids": sorted(list(all_uids))}
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def unlink_uid_from_discord_account(discord_id: str, uid_to_remove: str):
+    """Removes a single UID from a consolidated Discord save, or unlinks Discord if it was the only UID."""
+    discord_id = str(discord_id).strip()
+    uid_to_remove = str(uid_to_remove).strip()
+    master_uid = get_uid_by_discord_id(discord_id)
+    if not master_uid:
+        return False, "not_linked"
+
+    parts = [u.strip() for u in master_uid.split(",") if u.strip()]
+    if uid_to_remove not in parts:
+        return False, "uid_not_in_account"
+
+    if len(parts) <= 1:
+        unlink_discord_account(master_uid)
+        return True, "unlinked_last"
+
+    remaining = [u for u in parts if u != uid_to_remove]
+    new_master = ", ".join(remaining)
+    conn = get_db_connection()
+    row = conn.execute("SELECT DISCORD FROM players WHERE uid = ?", (master_uid,)).fetchone()
+    try:
+        d_obj = json.loads(row["DISCORD"] or "{}") if row else {}
+    except Exception:
+        d_obj = {}
+    d_obj["uids"] = remaining
+    conn.execute(
+        "UPDATE players SET uid = ?, ID = ?, DISCORD = ?, last_updated = CURRENT_TIMESTAMP WHERE uid = ?",
+        (new_master, new_master, json.dumps(d_obj), master_uid),
+    )
+    conn.commit()
+    conn.close()
+    return True, "removed"
+
 
 if __name__ == "__main__":
     init_db()

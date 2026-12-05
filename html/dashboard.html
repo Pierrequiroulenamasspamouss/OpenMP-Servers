@@ -182,8 +182,12 @@
         </div>
         <button id="btn-login" onclick="login()">Enter Dashboard</button>
         
-        <a href="https://discord.gg/jcpbMGDzzW" target="_blank" class="discord-link">
-            Join the Discord
+        <button id="btn-discord-login" onclick="loginWithDiscord()" style="margin-top: 0.75rem; background: #5865F2; color: white; box-shadow: 0 4px 14px rgba(88, 101, 242, 0.39);">
+            <i class="fa-brands fa-discord" style="margin-right: 8px;"></i>Login with Discord
+        </button>
+
+        <a href="https://discord.gg/jcpbMGDzzW" target="_blank" class="discord-link" style="background: #334155;">
+            Join the Discord Server
         </a>
     </div>
 
@@ -199,7 +203,44 @@
                 <strong>Warning:</strong> Your profile is not secured with a password. Click here to set one to protect your data!
             </div>
             
-            <p>Welcome back, <strong id="display-name">Player</strong>!</p>
+            <p>Welcome back, <strong id="display-name">Player</strong>! <span id="discord-badge" style="margin-left: 8px; font-size: 0.85rem; padding: 3px 10px; border-radius: 999px; background: #e2e8f0; color: #475569;">Discord: Checking...</span></p>
+            <div id="island-stats-bar" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 0.75rem; margin-top: 1rem;">
+                <div style="background: rgba(14,165,233,0.1); padding: 0.6rem 0.9rem; border-radius: 12px;"><div style="font-size: 0.75rem; color: var(--text-light);">Level</div><div id="stat-level" style="font-weight: 800; font-size: 1.2rem;">-</div></div>
+                <div style="background: rgba(250,204,21,0.15); padding: 0.6rem 0.9rem; border-radius: 12px;"><div style="font-size: 0.75rem; color: var(--text-light);">Sand Dollars</div><div id="stat-sand" style="font-weight: 800; font-size: 1.2rem;">-</div></div>
+                <div style="background: rgba(250,204,21,0.15); padding: 0.6rem 0.9rem; border-radius: 12px;"><div style="font-size: 0.75rem; color: var(--text-light);">Doubloons</div><div id="stat-doubloons" style="font-weight: 800; font-size: 1.2rem;">-</div></div>
+                <div style="background: rgba(15,23,42,0.06); padding: 0.6rem 0.9rem; border-radius: 12px;"><div style="font-size: 0.75rem; color: var(--text-light);">Playtime</div><div id="stat-playtime" style="font-weight: 800; font-size: 1.2rem;">-</div></div>
+            </div>
+        </div>
+
+        <!-- Discord-only Multi-UID & Devices Panel (visible only when logged in via Discord) -->
+        <div id="discord-multi-panel" class="glass-panel" style="display: none; border: 2px solid rgba(88, 101, 242, 0.3);">
+            <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 1rem;">
+                <h2 style="margin-bottom: 0; font-size: 1.4rem;"><i class="fa-brands fa-discord" style="color: #5865F2; margin-right: 8px;"></i>Linked UIDs & Devices</h2>
+                <span id="active-session-pill" style="font-size: 0.85rem; padding: 4px 12px; border-radius: 999px; background: #e2e8f0; color: #334155;">No active game lock</span>
+            </div>
+            <p style="font-size: 0.9rem; margin-bottom: 1rem;">All UIDs linked to your Discord share <strong>one synchronized save & inventory</strong>. Only one device can be logged in at a time to prevent save conflicts.</p>
+
+            <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 1rem;">
+                <input type="text" id="link-new-uid" placeholder="Enter Game UID to link" style="flex: 2; min-width: 170px;">
+                <input type="password" id="link-new-pwd" placeholder="Save Password (if set)" style="flex: 1; min-width: 150px;">
+                <button style="flex: 1; min-width: 150px; background: #5865F2; color: white;" onclick="linkUidToDiscord()">Link UID to Save</button>
+            </div>
+
+            <div id="discord-active-lock-box" style="display: none; background: #fef3c7; border: 1px solid #fcd34d; color: #92400e; padding: 0.75rem 1rem; border-radius: 12px; margin-bottom: 1rem; justify-content: space-between; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+                <span id="discord-active-lock-text" style="font-size: 0.9rem;"></span>
+                <button class="danger" style="width: auto; padding: 0.45rem 1rem; font-size: 0.85rem;" onclick="releaseActiveLock()">Release Active Lock</button>
+            </div>
+
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem;">
+                <div style="background: rgba(255,255,255,0.85); padding: 1rem; border-radius: 14px;">
+                    <h4 style="margin-bottom: 0.5rem;">Linked Game UIDs</h4>
+                    <div id="discord-linked-uids-list" style="font-size: 0.9rem; color: var(--text-light);">None linked yet.</div>
+                </div>
+                <div style="background: rgba(255,255,255,0.85); padding: 1rem; border-radius: 14px;">
+                    <h4 style="margin-bottom: 0.5rem;">Devices Logged In</h4>
+                    <div id="discord-devices-list" style="font-size: 0.85rem; color: var(--text-light); max-height: 180px; overflow-y: auto;">No devices recorded yet.</div>
+                </div>
+            </div>
         </div>
 
         <div class="grid-2">
@@ -217,9 +258,12 @@
             <!-- Profile & Socials -->
             <div class="action-card">
                 <h3>Profile & Socials</h3>
-                <p style="font-size: 0.875rem;">Manage your linked accounts and display name.</p>
+                <p style="font-size: 0.875rem;">Manage your linked Discord account and display name.</p>
                 <button class="secondary" onclick="openModal('profile-modal')">Change Name & Avatar</button>
-                <button class="danger" style="margin-top: 0.5rem;" onclick="unlinkSocials()">Unlink Socials (Discord)</button>
+                <button id="btn-connect-discord" style="margin-top: 0.5rem; background: #5865F2; color: white; box-shadow: 0 4px 14px rgba(88, 101, 242, 0.35);" onclick="connectDiscordSave()">
+                    <i class="fa-brands fa-discord" style="margin-right: 6px;"></i>Connect Save with Discord
+                </button>
+                <button id="btn-unlink-discord" class="danger" style="margin-top: 0.5rem;" onclick="unlinkSocials()">Unlink Socials (Discord)</button>
             </div>
 
             <!-- Migrate Save -->
@@ -234,6 +278,16 @@
                 <h3>View Inventory</h3>
                 <p style="font-size: 0.875rem;">Checkout your resources and currencies.</p>
                 <button class="secondary" onclick="viewInventory()">Show Inventory</button>
+            </div>
+
+            <!-- Social Event Party (Discord) -->
+            <div class="action-card" style="grid-column: span 2;">
+                <h3><i class="fa-brands fa-discord" style="color: #5865F2; margin-right: 8px;"></i>Social Event Party Finder</h3>
+                <p style="font-size: 0.875rem; margin-bottom: 0.75rem;">Looking for teammates for the Timed Social Event? Post an invite to Discord so other players can join your party!</p>
+                <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
+                    <input type="text" id="party-msg-input" placeholder="Optional message (e.g. Need 2 active players!)" style="flex: 2; min-width: 220px;">
+                    <button style="flex: 1; min-width: 200px; background: #5865F2; color: white;" onclick="requestTseParty()">Post Party to Discord</button>
+                </div>
             </div>
 
             <!-- Special Events & Offers Management (Per-Player) -->
@@ -358,8 +412,38 @@
     </div>
 </div>
 
+<div id="discord-conflict-modal" class="modal">
+    <div class="modal-content">
+        <span class="close-btn" onclick="resolveDiscordConflict('cancel')">&times;</span>
+        <h2>Discord Already Linked</h2>
+        <p id="conflict-desc" style="margin-bottom: 1rem;">This Discord account is already linked to another island save.</p>
+        <div id="conflict-comparison" style="background: #f1f5f9; padding: 1rem; border-radius: 12px; margin-bottom: 1.25rem; font-size: 0.9rem;"></div>
+        <div style="display: flex; flex-direction: column; gap: 0.6rem;">
+            <button style="background: #5865F2; color: white;" onclick="resolveDiscordConflict('move_to_current')">Move Discord to Current Save</button>
+            <button class="secondary" onclick="resolveDiscordConflict('switch_to_existing')">Switch Dashboard to Existing Save</button>
+            <button class="danger" onclick="resolveDiscordConflict('cancel')">Cancel</button>
+        </div>
+    </div>
+</div>
+
+<div id="discord-merge-modal" class="modal">
+    <div class="modal-content">
+        <span class="close-btn" onclick="closeModal('discord-merge-modal')">&times;</span>
+        <h2>Choose Save to Synchronize</h2>
+        <p style="margin-bottom: 1rem;">Both your existing Discord save and the UID you are linking have progress. Once merged, <strong>all linked UIDs will share one single save</strong>. Which save's content should be kept?</p>
+        <div id="merge-comparison" style="background: #f1f5f9; padding: 1rem; border-radius: 12px; margin-bottom: 1.25rem; font-size: 0.9rem;"></div>
+        <div style="display: flex; flex-direction: column; gap: 0.6rem;">
+            <button style="background: #5865F2; color: white;" onclick="confirmMergeChoice('existing')">Keep Existing Discord Save (Sync to New UID)</button>
+            <button class="secondary" onclick="confirmMergeChoice('new')">Use New UID's Save (Overwrite Shared Save)</button>
+            <button class="danger" onclick="closeModal('discord-merge-modal')">Cancel</button>
+        </div>
+    </div>
+</div>
+
 <script>
     let currentSession = null;
+    let discordSession = null;
+    let pendingMergeRequest = null;
     
     function showMsg(msg, type) {
         const el = document.getElementById('status-msg');
@@ -392,30 +476,357 @@
         });
     }
 
+    function enterDashboardSession(uid, token, name, secured, dSession = null) {
+        currentSession = uid && token ? { uid: uid, token: token } : null;
+        if (dSession) discordSession = dSession;
+        try {
+            sessionStorage.setItem('openmp_dash_session', JSON.stringify({
+                uid: currentSession ? currentSession.uid : null,
+                token: currentSession ? currentSession.token : null,
+                name,
+                secured,
+                discordSession: discordSession
+            }));
+        } catch(e) {}
+        document.getElementById('login-view').style.display = 'none';
+        document.getElementById('dashboard-view').style.display = 'block';
+        document.getElementById('display-uid').innerText = uid || 'No UID linked yet';
+        document.getElementById('display-name').innerText = name || (discordSession ? discordSession.discord_username : 'Player');
+        document.getElementById('security-warning').style.display = (currentSession && !secured) ? 'block' : 'none';
+
+        const cardsGrid = document.querySelector('#dashboard-view .grid-2');
+        const statsBar = document.getElementById('island-stats-bar');
+        const discordPanel = document.getElementById('discord-multi-panel');
+
+        if (discordSession && discordSession.discord_id) {
+            discordPanel.style.display = 'block';
+            fetchDiscordAccountDetails();
+        } else {
+            discordPanel.style.display = 'none';
+        }
+
+        if (currentSession) {
+            if (cardsGrid) cardsGrid.style.display = 'grid';
+            if (statsBar) statsBar.style.display = 'grid';
+            fetchPlayerEventStatus();
+            fetchProfileStatus();
+        } else {
+            if (cardsGrid) cardsGrid.style.display = 'none';
+            if (statsBar) statsBar.style.display = 'none';
+            const badge = document.getElementById('discord-badge');
+            if (badge && discordSession) {
+                badge.innerText = `Discord: @${discordSession.discord_username || discordSession.discord_id}`;
+                badge.style.background = '#5865F2';
+                badge.style.color = '#ffffff';
+            }
+        }
+    }
+
     function login() {
         const uid = document.getElementById('login-uid').value.trim();
         const pwd = document.getElementById('login-password').value;
         if(!uid) return showMsg("Please enter a UID", 'error');
+        discordSession = null;
         
         apiCall('/api/dashboard/login', {uid, password: pwd}, (res) => {
             const resolvedUid = res.resolved_uid || uid;
-            currentSession = { uid: resolvedUid, token: res.token };
-            document.getElementById('login-view').style.display = 'none';
-            document.getElementById('dashboard-view').style.display = 'block';
-            document.getElementById('display-uid').innerText = resolvedUid;
-            document.getElementById('display-name').innerText = res.name || 'Player';
-            
-            document.getElementById('security-warning').style.display = res.secured ? 'none' : 'block';
-            fetchPlayerEventStatus();
+            enterDashboardSession(resolvedUid, res.token, res.name, res.secured, null);
         });
+    }
+
+    function loginWithDiscord() {
+        window.location.href = '/auth/discord/login?mode=dashboard_login';
+    }
+
+    function connectDiscordSave() {
+        if(!currentSession) return;
+        try {
+            sessionStorage.setItem('openmp_dash_session', JSON.stringify({
+                uid: currentSession.uid,
+                token: currentSession.token,
+                name: document.getElementById('display-name').innerText,
+                secured: document.getElementById('security-warning').style.display === 'none'
+            }));
+        } catch(e) {}
+        window.location.href = `/auth/discord/login?mode=dashboard_link&uid=${encodeURIComponent(currentSession.uid)}&token=${encodeURIComponent(currentSession.token)}`;
     }
 
     function logout() {
         currentSession = null;
+        discordSession = null;
+        try { sessionStorage.removeItem('openmp_dash_session'); } catch(e) {}
         document.getElementById('login-view').style.display = 'block';
         document.getElementById('dashboard-view').style.display = 'none';
         document.getElementById('login-password').value = '';
     }
+
+    function fetchDiscordAccountDetails() {
+        if (!discordSession || !discordSession.discord_id) return;
+        fetch(`/api/dashboard/discord_account?discord_id=${encodeURIComponent(discordSession.discord_id)}&discord_token=${encodeURIComponent(discordSession.discord_token)}&_t=${Date.now()}`, { cache: 'no-store' })
+        .then(r => r.json())
+        .then(res => {
+            if (res.error) return;
+            const uidListEl = document.getElementById('discord-linked-uids-list');
+            const devListEl = document.getElementById('discord-devices-list');
+            const lockBox = document.getElementById('discord-active-lock-box');
+            const lockText = document.getElementById('discord-active-lock-text');
+            const lockPill = document.getElementById('active-session-pill');
+
+            if (res.linked && res.linked_uids && res.linked_uids.length > 0) {
+                uidListEl.innerHTML = res.linked_uids.map(u => `
+                    <div style="display:flex; justify-content:space-between; align-items:center; padding: 4px 0; border-bottom: 1px solid rgba(0,0,0,0.06);">
+                        <code>${u}</code>
+                        <button class="danger" style="width:auto; padding: 2px 10px; font-size: 0.75rem;" onclick="unlinkSingleUid('${u}')">Unlink</button>
+                    </div>
+                `).join('');
+            } else {
+                uidListEl.innerHTML = 'No UIDs linked yet. Enter a Game UID above to link your first save!';
+            }
+
+            if (res.devices && res.devices.length > 0) {
+                devListEl.innerHTML = res.devices.map(d => `
+                    <div style="padding: 5px 0; border-bottom: 1px solid rgba(0,0,0,0.06);">
+                        <strong>${d.platform || 'Unknown'}</strong>${d.model ? ' (' + d.model + ')' : ''}
+                        <div style="font-size: 0.75rem; color: #64748b;">UID: ${d.uid_used || '-'} • Logins: ${d.login_count || 1} • Last: ${d.last_seen || '-'}</div>
+                    </div>
+                `).join('');
+            } else {
+                devListEl.innerHTML = 'No device logins recorded yet.';
+            }
+
+            if (res.active_session) {
+                lockPill.innerText = `Active: ${res.active_session.device}`;
+                lockPill.style.background = '#fef3c7';
+                lockPill.style.color = '#92400e';
+                lockBox.style.display = 'flex';
+                lockText.innerText = `Device "${res.active_session.device}" (UID ${res.active_session.uid_used || '?'}) currently holds the active play lock.`;
+            } else {
+                lockPill.innerText = 'No active game lock';
+                lockPill.style.background = '#dcfce7';
+                lockPill.style.color = '#166534';
+                lockBox.style.display = 'none';
+            }
+
+            if (res.linked && res.master_uid && res.token && (!currentSession || currentSession.uid !== res.master_uid)) {
+                enterDashboardSession(res.master_uid, res.token, res.stats ? res.stats.name : discordSession.discord_username, res.stats ? res.stats.has_password : false, discordSession);
+            } else if (!res.linked && currentSession) {
+                enterDashboardSession(null, null, discordSession.discord_username, false, discordSession);
+            }
+        });
+    }
+
+    function linkUidToDiscord(keepSaveOf = 'ask') {
+        if (!discordSession) return;
+        const targetUid = (pendingMergeRequest && keepSaveOf !== 'ask') ? pendingMergeRequest.target_uid : document.getElementById('link-new-uid').value.trim();
+        const pwd = (pendingMergeRequest && keepSaveOf !== 'ask') ? pendingMergeRequest.password : document.getElementById('link-new-pwd').value;
+        if (!targetUid) return showMsg('Please enter a Game UID to link.', 'error');
+
+        fetch('/api/dashboard/discord_link_uid', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                discord_id: discordSession.discord_id,
+                discord_token: discordSession.discord_token,
+                discord_username: discordSession.discord_username,
+                discord_avatar: discordSession.discord_avatar,
+                target_uid: targetUid,
+                password: pwd,
+                keep_save_of: keepSaveOf
+            })
+        })
+        .then(r => r.json())
+        .then(res => {
+            if (res.error) return showMsg(res.error, 'error');
+            if (res.status === 'choose_save') {
+                pendingMergeRequest = { target_uid: targetUid, password: pwd };
+                const ex = res.existing_stats || {};
+                const nw = res.new_stats || {};
+                document.getElementById('merge-comparison').innerHTML = `
+                    <div><strong>Existing Discord Save:</strong> Lv. ${ex.level || 1} | ${(ex.sand_dollars || 0).toLocaleString()} Sand Dollars | ${(ex.doubloons || 0).toLocaleString()} Doubloons</div>
+                    <div style="margin-top:6px;"><strong>New UID (${targetUid}):</strong> Lv. ${nw.level || 1} | ${(nw.sand_dollars || 0).toLocaleString()} Sand Dollars | ${(nw.doubloons || 0).toLocaleString()} Doubloons</div>
+                `;
+                openModal('discord-merge-modal');
+                return;
+            }
+            pendingMergeRequest = null;
+            closeModal('discord-merge-modal');
+            document.getElementById('link-new-uid').value = '';
+            document.getElementById('link-new-pwd').value = '';
+            if (res.msg) showMsg(res.msg, 'success');
+            if (res.master_uid && res.token) {
+                enterDashboardSession(res.master_uid, res.token, discordSession.discord_username, false, discordSession);
+            } else {
+                fetchDiscordAccountDetails();
+            }
+        })
+        .catch(err => showMsg('Error: ' + err, 'error'));
+    }
+
+    function confirmMergeChoice(choice) {
+        linkUidToDiscord(choice);
+    }
+
+    function unlinkSingleUid(uidToRemove) {
+        if (!discordSession) return;
+        if (!confirm(`Unlink UID ${uidToRemove} from your Discord account?`)) return;
+        apiCall('/api/dashboard/discord_unlink_uid', {
+            discord_id: discordSession.discord_id,
+            discord_token: discordSession.discord_token,
+            target_uid: uidToRemove
+        }, (res) => {
+            if (res.master_uid && res.token) {
+                enterDashboardSession(res.master_uid, res.token, discordSession.discord_username, false, discordSession);
+            } else {
+                enterDashboardSession(null, null, discordSession.discord_username, false, discordSession);
+            }
+        });
+    }
+
+    function releaseActiveLock() {
+        const payload = discordSession
+            ? { discord_id: discordSession.discord_id, discord_token: discordSession.discord_token }
+            : (currentSession ? { uid: currentSession.uid, token: currentSession.token } : null);
+        if (!payload) return;
+        apiCall('/api/dashboard/discord_release_session', payload, () => {
+            fetchDiscordAccountDetails();
+        });
+    }
+
+    function formatPlaytime(seconds) {
+        seconds = parseInt(seconds || 0);
+        const h = Math.floor(seconds / 3600);
+        const m = Math.floor((seconds % 3600) / 60);
+        if (h > 0) return `${h}h ${m}m`;
+        return `${m}m`;
+    }
+
+    function fetchProfileStatus() {
+        if(!currentSession) return;
+        fetch(`/api/dashboard/profile_status?uid=${encodeURIComponent(currentSession.uid)}&token=${encodeURIComponent(currentSession.token)}&_t=${Date.now()}`, { cache: 'no-store' })
+        .then(r => r.json())
+        .then(res => {
+            if (res.error || !res.stats) return;
+            const s = res.stats;
+            document.getElementById('display-name').innerText = s.name || 'Player';
+            document.getElementById('stat-level').innerText = s.level;
+            document.getElementById('stat-sand').innerText = s.sand_dollars.toLocaleString();
+            document.getElementById('stat-doubloons').innerText = s.doubloons.toLocaleString();
+            document.getElementById('stat-playtime').innerText = formatPlaytime(s.playtime);
+            const badge = document.getElementById('discord-badge');
+            const btnConnect = document.getElementById('btn-connect-discord');
+            const btnUnlink = document.getElementById('btn-unlink-discord');
+            if (s.discord_id) {
+                badge.innerText = `Discord: @${s.discord_username || s.discord_id}`;
+                badge.style.background = '#5865F2';
+                badge.style.color = '#ffffff';
+                if (btnConnect) btnConnect.innerHTML = '<i class="fa-brands fa-discord" style="margin-right: 6px;"></i>Reconnect / Switch Discord';
+                if (btnUnlink) btnUnlink.style.display = 'block';
+            } else {
+                badge.innerText = 'Discord: Not Connected';
+                badge.style.background = '#e2e8f0';
+                badge.style.color = '#475569';
+                if (btnConnect) btnConnect.innerHTML = '<i class="fa-brands fa-discord" style="margin-right: 6px;"></i>Connect Save with Discord';
+                if (btnUnlink) btnUnlink.style.display = 'none';
+            }
+        });
+    }
+
+    let pendingConflictNonce = null;
+
+    function resolveDiscordConflict(action) {
+        if (!pendingConflictNonce || !currentSession) {
+            closeModal('discord-conflict-modal');
+            return;
+        }
+        apiCall('/api/dashboard/discord_resolve_conflict', {
+            uid: currentSession.uid,
+            token: currentSession.token,
+            nonce: pendingConflictNonce,
+            action: action
+        }, (res) => {
+            pendingConflictNonce = null;
+            closeModal('discord-conflict-modal');
+            if (res.status === 'switched') {
+                enterDashboardSession(res.uid, res.token, res.name, res.secured);
+            } else {
+                fetchProfileStatus();
+            }
+        });
+    }
+
+    function requestTseParty() {
+        if (!currentSession) return;
+        const msg = document.getElementById('party-msg-input').value.trim();
+        apiCall('/api/dashboard/request_tse_party', {
+            uid: currentSession.uid,
+            token: currentSession.token,
+            message: msg
+        }, () => {
+            document.getElementById('party-msg-input').value = '';
+        });
+    }
+
+    window.addEventListener('DOMContentLoaded', () => {
+        const params = new URLSearchParams(window.location.search);
+        const discordNonce = params.get('discord_auth');
+        let savedSession = null;
+        try {
+            const raw = sessionStorage.getItem('openmp_dash_session');
+            if (raw) savedSession = JSON.parse(raw);
+        } catch(e) {}
+
+        if (savedSession && !discordNonce && (savedSession.uid || savedSession.discordSession)) {
+            enterDashboardSession(savedSession.uid, savedSession.token, savedSession.name, savedSession.secured, savedSession.discordSession || null);
+        }
+
+        if (discordNonce) {
+            window.history.replaceState({}, document.title, '/dashboard');
+            fetch(`/api/dashboard/discord_auth_result?nonce=${encodeURIComponent(discordNonce)}`)
+            .then(r => r.json())
+            .then(res => {
+                if (res.error) {
+                    if (savedSession && (savedSession.uid || savedSession.discordSession)) {
+                        enterDashboardSession(savedSession.uid, savedSession.token, savedSession.name, savedSession.secured, savedSession.discordSession || null);
+                    }
+                    return showMsg(res.error, 'error');
+                }
+                if (res.mode === 'dashboard_login') {
+                    if (res.status === 'ok') {
+                        const dSess = {
+                            discord_id: res.discord_id,
+                            discord_token: res.discord_token,
+                            discord_username: res.discord_username,
+                            discord_avatar: res.discord_avatar
+                        };
+                        enterDashboardSession(res.uid, res.token, res.name, res.secured, dSess);
+                        showMsg(`Logged in via Discord (@${res.discord_username || 'Discord'})!`, 'success');
+                    }
+                } else if (res.mode === 'dashboard_link') {
+                    const uid = res.uid || (savedSession && savedSession.uid);
+                    const token = res.token || (savedSession && savedSession.token);
+                    if (uid && token) {
+                        enterDashboardSession(uid, token, savedSession ? savedSession.name : 'Player', savedSession ? savedSession.secured : false);
+                    }
+                    if (res.status === 'linked' || res.status === 'already_linked_same') {
+                        showMsg(`Save connected to Discord @${res.discord_username || res.discord_id}!`, 'success');
+                        fetchProfileStatus();
+                    } else if (res.status === 'conflict') {
+                        pendingConflictNonce = discordNonce;
+                        const c = res.conflict_stats || {};
+                        const cur = res.current_stats || {};
+                        document.getElementById('conflict-comparison').innerHTML = `
+                            <div><strong>Current Save:</strong> UID ${cur.uid || uid} (Lv. ${cur.level || '?'}, ${(cur.sand_dollars || 0).toLocaleString()} Sand Dollars)</div>
+                            <div style="margin-top: 6px;"><strong>Existing Linked Save:</strong> UID ${c.uid || res.conflict_uid} (Lv. ${c.level || '?'}, ${(c.sand_dollars || 0).toLocaleString()} Sand Dollars)</div>
+                        `;
+                        openModal('discord-conflict-modal');
+                    } else if (res.status === 'has_other_discord') {
+                        showMsg('This save is already linked to a different Discord account. Unlink it first to switch.', 'warning');
+                    }
+                }
+            })
+            .catch(err => showMsg('Discord auth error: ' + err, 'error'));
+        }
+    });
 
     function setPassword() {
         const pwd = document.getElementById('new-password').value;
@@ -440,7 +851,9 @@
 
     function unlinkSocials() {
         if(confirm("Are you sure you want to unlink Discord?")) {
-            apiCall('/api/dashboard/unlink_socials', {uid: currentSession.uid, token: currentSession.token}, () => {});
+            apiCall('/api/dashboard/unlink_socials', {uid: currentSession.uid, token: currentSession.token}, () => {
+                fetchProfileStatus();
+            });
         }
     }
 

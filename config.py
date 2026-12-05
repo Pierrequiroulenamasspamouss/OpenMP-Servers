@@ -17,6 +17,7 @@ env_file = os.path.join(os.path.dirname(__file__), ".env")
 load_env(env_file)
 
 class Config:
+    SERVER_VERSION = os.getenv("SERVER_VERSION", "0.0.7")
     PORT_MAIN = int(os.getenv("PORT_MAIN", 44733))
     PORT_SECONDARY = int(os.getenv("PORT_SECONDARY", 44732))
     HOST = os.getenv("HOST", "0.0.0.0")
@@ -49,6 +50,14 @@ class Config:
 
     # Admin settings
     ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "admin")
+
+    # Discord Bot settings
+    DISCORD_BOT_TOKEN = os.getenv("DISCORD_BOT_TOKEN", "")
+    DISCORD_CHAT_CHANNEL_ID = int(os.getenv("DISCORD_CHAT_CHANNEL_ID", "0") or 0)
+    DISCORD_PARTY_CHANNEL_ID = int(os.getenv("DISCORD_PARTY_CHANNEL_ID", "0") or 0)
+    DISCORD_COMMAND_PREFIX = os.getenv("DISCORD_COMMAND_PREFIX", "!")
+    DISCORD_CHAT_TWO_WAY = os.getenv("DISCORD_CHAT_TWO_WAY", "true").lower() in ("true", "1", "yes")
+    DISCORD_BOT_ENABLED = os.getenv("DISCORD_BOT_ENABLED", "true").lower() in ("true", "1", "yes")
 
     # Database backup settings
     BACKUP_DIR = os.getenv("BACKUP_DIR", str(BASE_DIR / "player_data" / "backups"))

@@ -690,5 +690,252 @@ def toggle_holiday_offer():
     })
 
 
+@dashboard_bp.route('/api/dashboard/profile_status', methods=['GET'])
+def dashboard_profile_status():
+    uid = request.args.get('uid')
+    token = request.args.get('token')
+    if not uid or token != gen_token(uid):
+        return jsonify({"error": "Unauthorized"}), 401
+    from utils.db import get_player_island_stats, get_open_tse_party_requests
+    stats = get_player_island_stats(uid)
+    if not stats:
+        return jsonify({"error": "Player not found"}), 404
+    open_parties = get_open_tse_party_requests()
+    res = jsonify({
+        "stats": stats,
+        "open_parties_count": len(open_parties),
+        "server_version": Config.SERVER_VERSION,
+    })
+    res.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
+    return res
+
+
+@dashboard_bp.route('/api/dashboard/discord_auth_result', methods=['GET'])
+def dashboard_discord_auth_result():
+    import time
+    from routes.user import pending_dashboard_auth, PENDING_DISCORD_TTL_SECONDS
+    nonce = request.args.get('nonce', '').strip()
+    now = time.time()
+    for k in [k for k, v in list(pending_dashboard_auth.items()) if now - v.get('ts', 0) > PENDING_DISCORD_TTL_SECONDS]:
+        pending_dashboard_auth.pop(k, None)
+
+    entry = pending_dashboard_auth.get(nonce)
+    if not entry:
+        return jsonify({"error": "Discord login session expired or not found."}), 404
+    # Keep conflict entries until resolved; pop non-conflict entries
+    if entry.get("status") != "conflict":
+        pending_dashboard_auth.pop(nonce, None)
+    return jsonify(entry)
+
+
+@dashboard_bp.route('/api/dashboard/discord_resolve_conflict', methods=['POST'])
+def dashboard_discord_resolve_conflict():
+    from routes.user import pending_dashboard_auth
+    from utils.db import link_discord_direct, get_player_island_stats
+    data = request.json or {}
+    if not verify_session(data):
+        return jsonify({"error": "Unauthorized"}), 401
+
+    uid = data.get('uid')
+    nonce = data.get('nonce', '')
+    action = data.get('action', '')
+    entry = pending_dashboard_auth.get(nonce)
+    if not entry or entry.get("status") != "conflict":
+        return jsonify({"error": "Conflict session expired."}), 404
+
+    if action == "move_to_current":
+        ok, status_code, info = link_discord_direct(
+            uid,
+            entry["discord_id"],
+            entry.get("discord_username", ""),
+            entry.get("discord_avatar", ""),
+            force=True,
+        )
+        pending_dashboard_auth.pop(nonce, None)
+        if not ok:
+            return jsonify({"error": f"Failed to link: {status_code}"}), 400
+        return jsonify({
+            "status": "linked",
+            "uid": info.get("uid", uid),
+            "msg": f"Discord @{entry.get('discord_username', '')} is now linked to this save!"
+        })
+    elif action == "switch_to_existing":
+        conflict_uid = entry.get("conflict_uid")
+        pending_dashboard_auth.pop(nonce, None)
+        stats = get_player_island_stats(conflict_uid)
+        return jsonify({
+            "status": "switched",
+            "uid": conflict_uid,
+            "token": gen_token(conflict_uid),
+            "name": stats["name"] if stats else "Player",
+            "secured": stats["has_password"] if stats else False,
+            "msg": f"Switched to save {conflict_uid}!"
+        })
+    else:
+        pending_dashboard_auth.pop(nonce, None)
+        return jsonify({"status": "cancelled", "msg": "Discord link cancelled."})
+
+
+@dashboard_bp.route('/api/dashboard/request_tse_party', methods=['POST'])
+def dashboard_request_tse_party():
+    data = request.json or {}
+    if not verify_session(data):
+        return jsonify({"error": "Unauthorized"}), 401
+    uid = data.get('uid')
+    message = (data.get('message') or '').strip()[:200]
+    event_id = int(data.get('event_id') or 0)
+
+    # Auto-detect active TSE event from definitions.json if not provided
+    if not event_id and os.path.exists(DEFINITIONS_PATH):
+        try:
+            import time
+            now = int(time.time())
+            with open(DEFINITIONS_PATH, 'r', encoding='utf-8') as f:
+                defs = json.load(f)
+            events = defs.get('timedSocialEventDefinitions', [])
+            for ev in events:
+                if int(ev.get('startTime', 0)) <= now <= int(ev.get('finishTime', 0)):
+                    event_id = int(ev.get('id', 0))
+                    break
+            if not event_id and events:
+                event_id = int(events[0].get('id', 1))
+        except Exception:
+            pass
+    if not event_id:
+        event_id = 1
+
+    from utils.db import get_tse_team_for_user, create_tse_team_for_user, create_tse_party_request
+    team, _ = get_tse_team_for_user(event_id, uid)
+    if not team:
+        team, _ = create_tse_team_for_user(event_id, uid)
+
+    team_id = team['id']
+    req_id, created = create_tse_party_request(event_id, team_id, uid, message)
+    if created:
+        return jsonify({"msg": f"Party request #{team_id} posted! Discord players can now join your Social Event team.", "team_id": team_id, "event_id": event_id})
+    return jsonify({"msg": f"Party request for team #{team_id} is already open!", "team_id": team_id, "event_id": event_id})
+
+
+def _verify_discord_dash(discord_id, discord_token):
+    return bool(discord_id and discord_token == f"tok_discord_{discord_id}")
+
+
+@dashboard_bp.route('/api/dashboard/discord_account', methods=['GET'])
+def dashboard_discord_account():
+    discord_id = request.args.get('discord_id', '').strip()
+    discord_token = request.args.get('discord_token', '').strip()
+    if not _verify_discord_dash(discord_id, discord_token):
+        return jsonify({"error": "Unauthorized"}), 401
+
+    from utils.db import get_discord_account_details
+    details = get_discord_account_details(discord_id)
+    if not details:
+        return jsonify({
+            "linked": False,
+            "master_uid": None,
+            "token": None,
+            "linked_uids": [],
+            "devices": [],
+            "active_session": None,
+            "stats": None,
+        })
+
+    return jsonify({
+        "linked": True,
+        "master_uid": details["master_uid"],
+        "token": gen_token(details["master_uid"]),
+        "linked_uids": details["linked_uids"],
+        "devices": details["devices"],
+        "active_session": details["active_session"],
+        "stats": details["stats"],
+    })
+
+
+@dashboard_bp.route('/api/dashboard/discord_link_uid', methods=['POST'])
+def dashboard_discord_link_uid():
+    data = request.json or {}
+    discord_id = str(data.get('discord_id') or '').strip()
+    discord_token = str(data.get('discord_token') or '').strip()
+    if not _verify_discord_dash(discord_id, discord_token):
+        return jsonify({"error": "Unauthorized"}), 401
+
+    target_uid = str(data.get('target_uid') or '').strip()
+    password = str(data.get('password') or '')
+    keep_save_of = str(data.get('keep_save_of') or 'ask')
+    discord_username = str(data.get('discord_username') or '')
+    discord_avatar = str(data.get('discord_avatar') or '')
+
+    if not target_uid:
+        return jsonify({"error": "Please enter a UID."}), 400
+
+    from utils.db import link_uid_to_discord_account
+    ok, status, info = link_uid_to_discord_account(
+        discord_id, discord_username, discord_avatar, target_uid, password=password, keep_save_of=keep_save_of
+    )
+    if not ok:
+        if status == "choose_save":
+            return jsonify({"status": "choose_save", **info})
+        err_map = {
+            "not_found": "UID not found in database. Launch the game online with that UID first.",
+            "wrong_password": "Incorrect password for that UID.",
+            "linked_to_other_discord": "That UID is already linked to a different Discord account.",
+        }
+        return jsonify({"error": err_map.get(status, f"Could not link UID ({status}).")}), 400
+
+    master_uid = info.get("master_uid")
+    return jsonify({
+        "status": status,
+        "master_uid": master_uid,
+        "token": gen_token(master_uid) if master_uid else None,
+        "msg": f"UID {target_uid} is now linked to your shared save!"
+    })
+
+
+@dashboard_bp.route('/api/dashboard/discord_unlink_uid', methods=['POST'])
+def dashboard_discord_unlink_uid():
+    data = request.json or {}
+    discord_id = str(data.get('discord_id') or '').strip()
+    discord_token = str(data.get('discord_token') or '').strip()
+    if not _verify_discord_dash(discord_id, discord_token):
+        return jsonify({"error": "Unauthorized"}), 401
+
+    target_uid = str(data.get('target_uid') or '').strip()
+    if not target_uid:
+        return jsonify({"error": "Missing target_uid."}), 400
+
+    from utils.db import unlink_uid_from_discord_account, get_uid_by_discord_id
+    ok, status = unlink_uid_from_discord_account(discord_id, target_uid)
+    if not ok:
+        return jsonify({"error": f"Could not unlink UID ({status})."}), 400
+
+    new_master = get_uid_by_discord_id(discord_id)
+    return jsonify({
+        "status": status,
+        "master_uid": new_master,
+        "token": gen_token(new_master) if new_master else None,
+        "msg": f"UID {target_uid} unlinked from your Discord account."
+    })
+
+
+@dashboard_bp.route('/api/dashboard/discord_release_session', methods=['POST'])
+def dashboard_discord_release_session():
+    data = request.json or {}
+    uid = data.get('uid')
+    discord_id = str(data.get('discord_id') or '').strip()
+    discord_token = str(data.get('discord_token') or '').strip()
+
+    authorized = verify_session(data) or _verify_discord_dash(discord_id, discord_token)
+    if not authorized:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    from utils.db import release_device_session, get_uid_by_discord_id
+    target = uid or (get_uid_by_discord_id(discord_id) if discord_id else None)
+    if not target:
+        return jsonify({"error": "No save linked."}), 404
+
+    release_device_session(target)
+    return jsonify({"msg": "Active device session lock released! You can now log in from another device."})
+
+
 
 

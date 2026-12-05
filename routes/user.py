@@ -16,6 +16,46 @@ user_bp = Blueprint('user', __name__)
 # Cache to store Discord profiles between browser authentication and game-side linking
 # Key: Game UID (from state), Value: Discord Profile Dict
 pending_discord_logins = {}
+# Cache for Dashboard Discord OAuth flows (keyed by nonce)
+pending_dashboard_auth = {}
+
+def _extract_device_info(req, data):
+    ua = req.headers.get("User-Agent", "")
+    ua_lower = ua.lower()
+    platform = (
+        data.get("platform")
+        or data.get("deviceType")
+        or data.get("os")
+        or req.headers.get("X-Platform")
+        or ""
+    )
+    if not platform:
+        if "android" in ua_lower:
+            platform = "Android"
+        elif "iphone" in ua_lower or "ipad" in ua_lower or "ios" in ua_lower:
+            platform = "iOS"
+        elif "windows" in ua_lower:
+            platform = "Windows"
+        elif "mac" in ua_lower:
+            platform = "macOS"
+        elif "unity" in ua_lower:
+            platform = "UnityClient"
+        else:
+            platform = "Unknown"
+
+    forwarded = req.headers.get("X-Forwarded-For", "")
+    ip = forwarded.split(",")[0].strip() if forwarded else (req.remote_addr or "")
+
+    return {
+        "platform": platform,
+        "model": data.get("deviceModel") or data.get("model") or data.get("hardware") or "",
+        "os_version": data.get("osVersion") or data.get("operatingSystem") or "",
+        "client_version": data.get("clientVersion") or data.get("version") or req.headers.get("X-Client-Version") or "",
+        "device_id": data.get("deviceId") or data.get("deviceUniqueIdentifier") or data.get("udid") or "",
+        "user_agent": ua,
+        "ip": ip,
+    }
+
 
 @user_bp.route('/rest/user/login', methods=['POST'])
 @user_bp.route('/rest/user/session', methods=['POST'])
@@ -32,6 +72,28 @@ def login():
     is_new = not player_exists(uid_str)
     
     print(f"[LOGIN] UserID={uid_str} | isNewUser={is_new}")
+
+    if not is_new:
+        dev_info = _extract_device_info(request, data)
+        dev_key = dev_info["device_id"] or f"{dev_info['platform']}|{dev_info['model']}|{dev_info['user_agent']}"
+        dev_label = f"{dev_info['platform']} ({dev_info['model']})" if dev_info["model"] else dev_info["platform"]
+        try:
+            from utils.db import check_and_acquire_device_session, record_player_device
+            allowed, active_info = check_and_acquire_device_session(uid_str, dev_key, device_label=dev_label)
+            if not allowed:
+                print(f"[LOGIN] Rejected concurrent login for {uid_str} from {dev_label}; active={active_info}", flush=True)
+                return jsonify({
+                    "error": {
+                        "code": 409,
+                        "responseCode": 409,
+                        "message": "CONCURRENT_LOGIN",
+                        "description": "Account is currently active on another device. Close the other session or release it from the Dashboard.",
+                        "details": active_info or {},
+                    }
+                }), 409
+            record_player_device(uid_str, dev_info)
+        except Exception as e:
+            print(f"[LOGIN] Device log error: {e}", flush=True)
     
     # Fetch existing social identities to prevent NRE in client
     from utils.db import get_db_connection, resolve_master_uid
@@ -152,9 +214,6 @@ def link_identity(user_id):
     
     # No conflict — link normally
     if identity_type in ['discord', 'facebook'] and external_id:
-        # Store the Discord link in the DB
-        conn = get_db_connection()
-        
         # Try to get extra info from pending cache
         raw = pending_discord_logins.get(user_id, {})
         profile = raw['profile'] if isinstance(raw, dict) and 'profile' in raw else raw
@@ -169,22 +228,8 @@ def link_identity(user_id):
         discord_username = profile.get('username', '')
         discord_avatar = profile.get('avatar', '')
         
-        discord_json = json.dumps({"id": external_id, "uids": [str(user_id)]})
-        
-        # Update Discord info and also name/avatar if they are default
-        conn.execute(
-            "UPDATE players SET DISCORD = ?, discord_username = ?, discord_avatar = ? WHERE uid = ?", 
-            (discord_json, discord_username, discord_avatar, master_uid)
-        )
-        
-        # If user has a default name, update it with discord name
-        from utils.db import MINION_NAMES
-        row = conn.execute("SELECT name FROM players WHERE uid = ?", (master_uid,)).fetchone()
-        if row and (not row['name'] or row['name'] in MINION_NAMES) and discord_username:
-            conn.execute("UPDATE players SET name = ? WHERE uid = ?", (discord_username, master_uid))
-            
-        conn.commit()
-        conn.close()
+        from utils.db import link_discord_direct
+        link_discord_direct(master_uid, external_id, discord_username, discord_avatar, force=False)
         
         # Clean up cache
         if user_id in pending_discord_logins:
@@ -410,7 +455,18 @@ def discord_login():
     if isinstance(redirect_uri, bytes):
         redirect_uri = redirect_uri.decode('utf-8')
     
-    uid = quote(request.args.get('uid', ''))
+    mode = request.args.get('mode', '').strip()
+    uid = request.args.get('uid', '').strip()
+    token = request.args.get('token', '').strip()
+
+    if mode in ('dashboard_login', 'dashboard_link'):
+        if mode == 'dashboard_link':
+            if not uid or token != f"tok_{uid}":
+                return "Unauthorized dashboard link request", 401
+        nonce = uuid.uuid4().hex
+        state_val = quote(f"dash|{mode}|{nonce}|{uid}")
+    else:
+        state_val = quote(uid)
     
     auth_url = (
         f"https://discord.com/api/oauth2/authorize"
@@ -418,7 +474,7 @@ def discord_login():
         f"&redirect_uri={quote(redirect_uri)}"
         f"&response_type=code"
         f"&scope=identify"
-        f"&state={uid}"
+        f"&state={state_val}"
     )
     
     from flask import redirect
@@ -432,7 +488,7 @@ def discord_callback():
     redirect_uri = get_discord_redirect_uri(request)
     
     code = request.args.get('code')
-    uid = request.args.get('state') # This is the internal game UID
+    raw_state = request.args.get('state', '')
     
     if not code:
         return "Error: No code provided", 400
@@ -465,10 +521,101 @@ def discord_callback():
     discord_id = user_profile.get('id')
     if not discord_id:
         return "Error: Failed to fetch Discord profile", 400
+
+    # 2b. Handle Dashboard OAuth flows
+    if raw_state.startswith('dash|'):
+        parts = raw_state.split('|', 3)
+        mode = parts[1] if len(parts) > 1 else ''
+        nonce = parts[2] if len(parts) > 2 else uuid.uuid4().hex
+        uid = parts[3] if len(parts) > 3 else ''
+        discord_username = user_profile.get('username', '')
+        discord_avatar = user_profile.get('avatar', '')
+
+        from utils.db import link_discord_direct, get_player_island_stats, get_db_connection
+        from flask import redirect
+
+        if mode == 'dashboard_login':
+            master_uid = get_uid_by_discord_id(discord_id)
+            if master_uid:
+                # Refresh username/avatar
+                link_discord_direct(master_uid, discord_id, discord_username, discord_avatar, force=False)
+                stats = get_player_island_stats(master_uid)
+                pending_dashboard_auth[nonce] = {
+                    "ts": time.time(),
+                    "mode": "dashboard_login",
+                    "status": "ok",
+                    "discord_session": True,
+                    "discord_id": str(discord_id),
+                    "discord_token": f"tok_discord_{discord_id}",
+                    "uid": master_uid,
+                    "token": f"tok_{master_uid}",
+                    "name": stats["name"] if stats else (discord_username or "Player"),
+                    "secured": stats["has_password"] if stats else False,
+                    "discord_username": discord_username,
+                    "discord_avatar": discord_avatar,
+                }
+            else:
+                pending_dashboard_auth[nonce] = {
+                    "ts": time.time(),
+                    "mode": "dashboard_login",
+                    "status": "ok",
+                    "discord_session": True,
+                    "discord_id": str(discord_id),
+                    "discord_token": f"tok_discord_{discord_id}",
+                    "uid": None,
+                    "token": None,
+                    "name": discord_username or "Discord User",
+                    "secured": False,
+                    "discord_username": discord_username,
+                    "discord_avatar": discord_avatar,
+                }
+            return redirect(f"/dashboard?discord_auth={nonce}")
+
+        elif mode == 'dashboard_link':
+            ok, status_code, info = link_discord_direct(uid, discord_id, discord_username, discord_avatar, force=False)
+            if ok:
+                pending_dashboard_auth[nonce] = {
+                    "ts": time.time(),
+                    "mode": "dashboard_link",
+                    "status": status_code,
+                    "uid": info.get("uid", uid),
+                    "token": f"tok_{info.get('uid', uid)}",
+                    "discord_id": str(discord_id),
+                    "discord_username": discord_username,
+                    "discord_avatar": discord_avatar,
+                }
+            elif status_code == "discord_used_elsewhere":
+                conflict_uid = info.get("conflict_uid")
+                pending_dashboard_auth[nonce] = {
+                    "ts": time.time(),
+                    "mode": "dashboard_link",
+                    "status": "conflict",
+                    "uid": uid,
+                    "token": f"tok_{uid}",
+                    "conflict_uid": conflict_uid,
+                    "conflict_stats": get_player_island_stats(conflict_uid),
+                    "current_stats": get_player_island_stats(uid),
+                    "discord_id": str(discord_id),
+                    "discord_username": discord_username,
+                    "discord_avatar": discord_avatar,
+                }
+            else:
+                pending_dashboard_auth[nonce] = {
+                    "ts": time.time(),
+                    "mode": "dashboard_link",
+                    "status": status_code,
+                    "uid": uid,
+                    "token": f"tok_{uid}",
+                    "discord_id": str(discord_id),
+                    "discord_username": discord_username,
+                    "discord_avatar": discord_avatar,
+                }
+            return redirect(f"/dashboard?discord_auth={nonce}")
         
     # 3. Store in pending cache instead of linking immediately
     # This allows the game to trigger the conflict resolution UI (Save Selection)
     # the target_uid here is the game UID passed via 'state' (which is 'uid' here)
+    uid = raw_state
     target_uid = uid if uid else discord_id
     pending_discord_logins[target_uid] = {"profile": user_profile, "ts": time.time()}
     

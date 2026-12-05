@@ -70,7 +70,7 @@ if __name__ == '__main__':
 
     mode_str = "PUBLIC (Production)" if Config.IS_PUBLIC else "LOCAL (Localhost)"
     print(f"==================================================", flush=True)
-    print(f">>> Kampai Server Mode: {mode_str}", flush=True)
+    print(f">>> Kampai Server v{Config.SERVER_VERSION} | Mode: {mode_str}", flush=True)
     print(f">>> Main Base URL:      {Config.get_base_url()}", flush=True)
     print(f">>> Secondary URL:      {Config.get_secondary_url()}", flush=True)
     print(f"==================================================", flush=True)
@@ -91,6 +91,8 @@ if __name__ == '__main__':
         print(f">>> Main Server started on port {Config.PORT_MAIN}", flush=True)
         from utils.db import start_backup_scheduler
         start_backup_scheduler()
+        from discord_bot import start_discord_bot_in_thread
+        start_discord_bot_in_thread()
 
     # Main server on PORT_MAIN (44733)
     app_main = create_app(Config.PORT_MAIN)
