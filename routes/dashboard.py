@@ -1,8 +1,17 @@
-from flask import Blueprint, jsonify, request, render_template, redirect
+from flask import Blueprint, jsonify, request, render_template, Response
 import json
 import os
-import sqlite3
-from utils.db import get_db_connection, DB_PATH, PLAYER_DATA_DIR, DEFINITIONS_PATH, resolve_master_uid
+import time
+from utils.db import (
+    get_db_connection, DEFINITIONS_PATH, resolve_master_uid,
+    _parse_inventory_stats, check_and_generate_social_events,
+    get_player_event_flags, player_has_christmas_minion, set_player_event_flag,
+    get_player_island_stats, get_open_tse_party_requests, link_discord_direct,
+    get_active_tse_event_id, get_tse_team_for_user, relaunch_tse_orderboard,
+    create_tse_team_for_user, create_tse_party_request,
+    get_discord_account_details, link_uid_to_discord_account,
+    unlink_uid_from_discord_account, get_uid_by_discord_id, release_device_session,
+)
 from config import Config
 
 dashboard_bp = Blueprint('dashboard', __name__)
@@ -11,20 +20,49 @@ EMPTY_PLAYER_JSON = getattr(Config, 'EMPTY_PLAYER_PATH', os.path.join(os.path.di
 if not os.path.exists(EMPTY_PLAYER_JSON):
     EMPTY_PLAYER_JSON = os.path.join(os.path.dirname(__file__), '..', 'empty_player.json')
 
-# Very simple unauthenticated token implementation for the session (real apps should use JWT or proper sessions)
-# Since UID + password check is lightweight, we use a basic static "token" generation.
+_LOC_CACHE = None
+_EVENT_FLAG_LABELS = {
+    "christmas_event_active": ("enabled", "disabled", "Christmas Event"),
+    "limited_buildings_unlocked": ("unlocked", "relocked", "Special Event Buildings"),
+    "holiday_offer_active": ("active", "hidden", "Holiday Offer"),
+}
+
+
 def gen_token(uid):
     return f"tok_{uid}"
+
 
 def verify_session(data):
     uid = data.get('uid')
     if not uid:
         return False
     token = data.get('token')
-    # Allow in-game client requests (which only send uid) or valid token authenticated dashboard requests
-    if token is not None and token != gen_token(uid):
-        return False
-    return True
+    return token is None or token == gen_token(uid)
+
+
+def _nocache(resp):
+    resp.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
+    return resp
+
+
+def _handle_event_flag(flag_name, toggle=False):
+    data = request.json or {}
+    if not verify_session(data):
+        return jsonify({"error": "Unauthorized"}), 401
+    uid = data.get('uid')
+    if toggle:
+        val = 0 if get_player_event_flags(uid).get(flag_name) else 1
+    else:
+        val = 1 if data.get('enabled') or data.get('active') else 0
+    set_player_event_flag(uid, flag_name, val)
+    on_lbl, off_lbl, title = _EVENT_FLAG_LABELS[flag_name]
+    state = on_lbl if val else off_lbl
+    verb = "are" if flag_name == "limited_buildings_unlocked" else "is"
+    return jsonify({
+        "status": "success",
+        flag_name: bool(val),
+        "msg": f"{title} {verb} now {state} for user {uid}!",
+    })
 
 @dashboard_bp.route('/dashboard', methods=['GET'])
 def render_dashboard():
@@ -90,7 +128,6 @@ def set_password():
 
 @dashboard_bp.route('/api/dashboard/reset_save', methods=['POST'])
 def reset_save():
-    import time
     data = request.json
     if not verify_session(data): return jsonify({"error": "Unauthorized"})
     uid = data.get('uid')
@@ -106,8 +143,8 @@ def reset_save():
     conn.execute('''
         UPDATE players 
         SET inventory = ?, DISCORD = '', discord_username = '', discord_avatar = '',
-            FACEBOOK = '', GOOGLE_PLAY = '', custom_name = '', custom_avatar = '',
-            totalAccumulatedGameplayDuration = 0, Time_played = 0,
+            custom_name = '', custom_avatar = '',
+            totalAccumulatedGameplayDuration = 0,
             lastPlayedTime = 2000000000, last_updated = CURRENT_TIMESTAMP
         WHERE uid = ?
     ''', (inventory_str, uid))
@@ -124,7 +161,7 @@ def unlink_socials():
     uid = data.get('uid')
     
     conn = get_db_connection()
-    conn.execute("UPDATE players SET DISCORD = '', discord_username = '', discord_avatar = '', FACEBOOK = '', GOOGLE_PLAY = '' WHERE uid = ?", (uid,))
+    conn.execute("UPDATE players SET DISCORD = '', discord_username = '', discord_avatar = '' WHERE uid = ?", (uid,))
     conn.commit()
     conn.close()
     
@@ -168,12 +205,10 @@ def backup_save():
             try: d[k] = json.loads(d[k])
             except: pass
             
-    from flask import Response
     return Response(json.dumps(d, indent=2), mimetype='application/json', headers={'Content-Disposition': f'attachment;filename=player_{uid}.json'})
 
 @dashboard_bp.route('/api/dashboard/upload_save', methods=['POST'])
 def upload_save():
-    import time
     data = request.json
     if not verify_session(data): return jsonify({"error": "Unauthorized"})
     uid = data.get('uid')
@@ -221,9 +256,6 @@ def upload_save():
                 fields_to_update[db_col] = payload[k]
                 break
 
-    if 'totalAccumulatedGameplayDuration' in fields_to_update:
-        fields_to_update['Time_played'] = fields_to_update['totalAccumulatedGameplayDuration']
-
     # Always ensure lastPlayedTime is set to a future timestamp (2000000000) so server save overrides local device save
     fields_to_update['lastPlayedTime'] = 2000000000
     # Always keep pendingTransactions empty
@@ -265,7 +297,7 @@ def migrate_save():
         
     progress_cols = [
         'inventory', 'unlocks', 'purchasedSales', 'villainQueue', 'triggers',
-        'totalAccumulatedGameplayDuration', 'Time_played', 'PlayerLevel', 'xp',
+        'totalAccumulatedGameplayDuration', 'PlayerLevel', 'xp',
         'completedOrders', 'highestFtueLevel'
     ]
     cols_str = ", ".join(progress_cols)
@@ -290,14 +322,21 @@ def migrate_save():
     return jsonify({"msg": f"Save migrated successfully {direction} {target}."})
 
 def get_loc_text(key):
-    # Quick simple search through EN.json to map LocKeys
-    loc_path = os.path.join(os.path.dirname(__file__), '..', 'loc_text', 'EN.json')
-    try:
-        with open(loc_path, 'r', encoding='utf-8') as f:
-            translations = json.load(f)
-            return translations.get(key, key)
-    except:
-        return key
+    global _LOC_CACHE
+    if _LOC_CACHE is None:
+        base_dir = os.path.join(os.path.dirname(__file__), '..', 'loc_text')
+        for fname in ('EN-US.json', 'EN.json'):
+            loc_path = os.path.join(base_dir, fname)
+            if os.path.exists(loc_path):
+                try:
+                    with open(loc_path, 'r', encoding='utf-8') as f:
+                        _LOC_CACHE = json.load(f)
+                        break
+                except Exception:
+                    pass
+        if _LOC_CACHE is None:
+            _LOC_CACHE = {}
+    return _LOC_CACHE.get(key, key)
 
 @dashboard_bp.route('/api/dashboard/inventory', methods=['GET'])
 def inventory():
@@ -391,8 +430,6 @@ def update_inventory_item():
     return jsonify({"msg": "Inventory updated display refreshed!"})
 
 # --- ADMIN DASHBOARD ---
-from config import Config
-
 def verify_admin_token(token):
     return token == f"tok_admin_{Config.ADMIN_PASSWORD}"
 
@@ -434,10 +471,9 @@ def admin_players():
     if not require_admin():
         return jsonify({"error": "Unauthorized"}), 401
         
-    from utils.db import _parse_inventory_stats
     conn = get_db_connection()
     rows = conn.execute('''
-        SELECT uid, name, PlayerLevel, xp, Time_played, discord_username, discord_avatar, last_updated, inventory
+        SELECT uid, name, PlayerLevel, xp, totalAccumulatedGameplayDuration, discord_username, discord_avatar, last_updated, inventory
         FROM players
         ORDER BY last_updated DESC
     ''').fetchall()
@@ -451,7 +487,7 @@ def admin_players():
             "name": r["name"] or "Player",
             "level": inv_level if inv_level > 0 else (r["PlayerLevel"] or 1),
             "xp": inv_xp if inv_xp > 0 else (r["xp"] or 0),
-            "playtime": r["Time_played"] or 0,
+            "playtime": r["totalAccumulatedGameplayDuration"] or 0,
             "discord_username": r["discord_username"] or "",
             "discord_avatar": r["discord_avatar"] or "",
             "last_updated": r["last_updated"]
@@ -523,18 +559,10 @@ def admin_get_social_events():
     if os.path.exists(DEFINITIONS_PATH):
         try:
             with open(DEFINITIONS_PATH, 'r') as f:
-                defs = json.load(f)
-                events = defs.get('timedSocialEventDefinitions', [])
+                events = json.load(f).get('timedSocialEventDefinitions', [])
         except Exception as e:
             print(f"[ADMIN] Error reading social events: {e}")
-            
-    import time
-    now = int(time.time())
-    
-    return jsonify({
-        "events": events,
-        "now": now
-    })
+    return jsonify({"events": events, "now": int(time.time())})
 
 @dashboard_bp.route('/api/admin/social_events/regenerate', methods=['POST'])
 def admin_regenerate_social_events():
@@ -542,17 +570,12 @@ def admin_regenerate_social_events():
         return jsonify({"error": "Unauthorized"}), 401
         
     try:
-        # Force check_and_generate_social_events by mocking expired check or deleting existing
-        # But wait! We can just modify definitions.json and write it
-        from utils.db import check_and_generate_social_events
-        # Let's call the function, but since it has a 4-week logic, let's force write by updating definitions.json to have empty events first, then running it!
         if os.path.exists(DEFINITIONS_PATH):
             with open(DEFINITIONS_PATH, 'r') as f:
                 d = json.load(f)
             d["timedSocialEventDefinitions"] = []
             with open(DEFINITIONS_PATH, 'w') as f:
                 json.dump(d, f, indent=2)
-                
         check_and_generate_social_events()
         return jsonify({"msg": "Social events successfully regenerated!"})
     except Exception as e:
@@ -561,27 +584,20 @@ def admin_regenerate_social_events():
 @dashboard_bp.route('/api/dashboard/player_events_status', methods=['GET'])
 def player_events_status():
     uid = request.args.get('uid')
-    token = request.args.get('token')
-    if token != gen_token(uid): return jsonify({"error": "Unauthorized"}), 401
-    from utils.db import get_player_event_flags, player_has_christmas_minion
+    if request.args.get('token') != gen_token(uid): return jsonify({"error": "Unauthorized"}), 401
     flags = get_player_event_flags(uid)
-    has_minion = player_has_christmas_minion(uid)
-    res = jsonify({
+    return _nocache(jsonify({
         "christmas_event_active": bool(flags.get("christmas_event_active")),
         "limited_buildings_unlocked": bool(flags.get("limited_buildings_unlocked")),
         "holiday_offer_active": bool(flags.get("holiday_offer_active")),
-        "christmas_minion_owned": bool(has_minion)
-    })
-    res.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
-    return res
+        "christmas_minion_owned": bool(player_has_christmas_minion(uid)),
+    }))
 
 @dashboard_bp.route('/api/dashboard/trigger_christmas_minion', methods=['POST'])
 def trigger_christmas_minion():
     data = request.json or {}
     if not verify_session(data): return jsonify({"error": "Unauthorized"}), 401
     uid = data.get('uid')
-    from utils.db import player_has_christmas_minion, set_player_event_flag
-    
     if player_has_christmas_minion(uid):
         return jsonify({
             "status": "already_owned",
@@ -589,7 +605,6 @@ def trigger_christmas_minion():
             "holiday_offer_active": False,
             "msg": "Christmas Minion is already in your inventory or on your island!"
         })
-    
     set_player_event_flag(uid, "holiday_offer_active", 1)
     return jsonify({
         "status": "success",
@@ -600,121 +615,46 @@ def trigger_christmas_minion():
 
 @dashboard_bp.route('/api/dashboard/set_christmas_event', methods=['POST'])
 def set_christmas_event():
-    data = request.json or {}
-    if not verify_session(data): return jsonify({"error": "Unauthorized"}), 401
-    uid = data.get('uid')
-    enabled = 1 if data.get('enabled') or data.get('active') else 0
-    from utils.db import set_player_event_flag
-    set_player_event_flag(uid, "christmas_event_active", enabled)
-    status_str = "enabled" if enabled else "disabled"
-    return jsonify({
-        "status": "success",
-        "christmas_event_active": bool(enabled),
-        "msg": f"Christmas Event is now {status_str} for user {uid}!"
-    })
+    return _handle_event_flag("christmas_event_active", toggle=False)
 
 @dashboard_bp.route('/api/dashboard/set_limited_buildings', methods=['POST'])
 def set_limited_buildings():
-    data = request.json or {}
-    if not verify_session(data): return jsonify({"error": "Unauthorized"}), 401
-    uid = data.get('uid')
-    enabled = 1 if data.get('enabled') or data.get('active') else 0
-    from utils.db import set_player_event_flag
-    set_player_event_flag(uid, "limited_buildings_unlocked", enabled)
-    status_str = "unlocked" if enabled else "relocked"
-    return jsonify({
-        "status": "success",
-        "limited_buildings_unlocked": bool(enabled),
-        "msg": f"Special Event Buildings are now {status_str} for user {uid}!"
-    })
+    return _handle_event_flag("limited_buildings_unlocked", toggle=False)
 
 @dashboard_bp.route('/api/dashboard/set_holiday_offer', methods=['POST'])
 def set_holiday_offer():
-    data = request.json or {}
-    if not verify_session(data): return jsonify({"error": "Unauthorized"}), 401
-    uid = data.get('uid')
-    enabled = 1 if data.get('enabled') or data.get('active') else 0
-    from utils.db import set_player_event_flag
-    set_player_event_flag(uid, "holiday_offer_active", enabled)
-    status_str = "active" if enabled else "hidden"
-    return jsonify({
-        "status": "success",
-        "holiday_offer_active": bool(enabled),
-        "msg": f"Holiday Offer is now {status_str} for user {uid}!"
-    })
+    return _handle_event_flag("holiday_offer_active", toggle=False)
 
 @dashboard_bp.route('/api/dashboard/toggle_christmas_event', methods=['POST'])
 def toggle_christmas_event():
-    data = request.json or {}
-    if not verify_session(data): return jsonify({"error": "Unauthorized"}), 401
-    uid = data.get('uid')
-    from utils.db import get_player_event_flags, set_player_event_flag
-    flags = get_player_event_flags(uid)
-    new_val = 0 if flags.get("christmas_event_active") else 1
-    set_player_event_flag(uid, "christmas_event_active", new_val)
-    status_str = "enabled" if new_val else "disabled"
-    return jsonify({
-        "status": "success",
-        "christmas_event_active": bool(new_val),
-        "msg": f"Christmas Event is now {status_str} for user {uid}!"
-    })
+    return _handle_event_flag("christmas_event_active", toggle=True)
 
 @dashboard_bp.route('/api/dashboard/toggle_limited_buildings', methods=['POST'])
 def toggle_limited_buildings():
-    data = request.json or {}
-    if not verify_session(data): return jsonify({"error": "Unauthorized"}), 401
-    uid = data.get('uid')
-    from utils.db import get_player_event_flags, set_player_event_flag
-    flags = get_player_event_flags(uid)
-    new_val = 0 if flags.get("limited_buildings_unlocked") else 1
-    set_player_event_flag(uid, "limited_buildings_unlocked", new_val)
-    status_str = "unlocked" if new_val else "relocked"
-    return jsonify({
-        "status": "success",
-        "limited_buildings_unlocked": bool(new_val),
-        "msg": f"Special Event Buildings are now {status_str} for user {uid}!"
-    })
+    return _handle_event_flag("limited_buildings_unlocked", toggle=True)
 
 @dashboard_bp.route('/api/dashboard/toggle_holiday_offer', methods=['POST'])
 def toggle_holiday_offer():
-    data = request.json or {}
-    if not verify_session(data): return jsonify({"error": "Unauthorized"}), 401
-    uid = data.get('uid')
-    from utils.db import get_player_event_flags, set_player_event_flag
-    flags = get_player_event_flags(uid)
-    new_val = 0 if flags.get("holiday_offer_active") else 1
-    set_player_event_flag(uid, "holiday_offer_active", new_val)
-    status_str = "active" if new_val else "hidden"
-    return jsonify({
-        "status": "success",
-        "holiday_offer_active": bool(new_val),
-        "msg": f"Holiday Offer is now {status_str} for user {uid}!"
-    })
+    return _handle_event_flag("holiday_offer_active", toggle=True)
 
 
 @dashboard_bp.route('/api/dashboard/profile_status', methods=['GET'])
 def dashboard_profile_status():
     uid = request.args.get('uid')
-    token = request.args.get('token')
-    if not uid or token != gen_token(uid):
+    if not uid or request.args.get('token') != gen_token(uid):
         return jsonify({"error": "Unauthorized"}), 401
-    from utils.db import get_player_island_stats, get_open_tse_party_requests
     stats = get_player_island_stats(uid)
     if not stats:
         return jsonify({"error": "Player not found"}), 404
-    open_parties = get_open_tse_party_requests()
-    res = jsonify({
+    return _nocache(jsonify({
         "stats": stats,
-        "open_parties_count": len(open_parties),
+        "open_parties_count": len(get_open_tse_party_requests()),
         "server_version": Config.SERVER_VERSION,
-    })
-    res.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
-    return res
+    }))
 
 
 @dashboard_bp.route('/api/dashboard/discord_auth_result', methods=['GET'])
 def dashboard_discord_auth_result():
-    import time
     from routes.user import pending_dashboard_auth, PENDING_DISCORD_TTL_SECONDS
     nonce = request.args.get('nonce', '').strip()
     now = time.time()
@@ -724,7 +664,6 @@ def dashboard_discord_auth_result():
     entry = pending_dashboard_auth.get(nonce)
     if not entry:
         return jsonify({"error": "Discord login session expired or not found."}), 404
-    # Keep conflict entries until resolved; pop non-conflict entries
     if entry.get("status") != "conflict":
         pending_dashboard_auth.pop(nonce, None)
     return jsonify(entry)
@@ -733,25 +672,18 @@ def dashboard_discord_auth_result():
 @dashboard_bp.route('/api/dashboard/discord_resolve_conflict', methods=['POST'])
 def dashboard_discord_resolve_conflict():
     from routes.user import pending_dashboard_auth
-    from utils.db import link_discord_direct, get_player_island_stats
     data = request.json or {}
     if not verify_session(data):
         return jsonify({"error": "Unauthorized"}), 401
 
-    uid = data.get('uid')
-    nonce = data.get('nonce', '')
-    action = data.get('action', '')
+    uid, nonce, action = data.get('uid'), data.get('nonce', ''), data.get('action', '')
     entry = pending_dashboard_auth.get(nonce)
     if not entry or entry.get("status") != "conflict":
         return jsonify({"error": "Conflict session expired."}), 404
 
     if action == "move_to_current":
         ok, status_code, info = link_discord_direct(
-            uid,
-            entry["discord_id"],
-            entry.get("discord_username", ""),
-            entry.get("discord_avatar", ""),
-            force=True,
+            uid, entry["discord_id"], entry.get("discord_username", ""), entry.get("discord_avatar", ""), force=True
         )
         pending_dashboard_auth.pop(nonce, None)
         if not ok:
@@ -761,7 +693,7 @@ def dashboard_discord_resolve_conflict():
             "uid": info.get("uid", uid),
             "msg": f"Discord @{entry.get('discord_username', '')} is now linked to this save!"
         })
-    elif action == "switch_to_existing":
+    if action == "switch_to_existing":
         conflict_uid = entry.get("conflict_uid")
         pending_dashboard_auth.pop(nonce, None)
         stats = get_player_island_stats(conflict_uid)
@@ -773,9 +705,43 @@ def dashboard_discord_resolve_conflict():
             "secured": stats["has_password"] if stats else False,
             "msg": f"Switched to save {conflict_uid}!"
         })
-    else:
-        pending_dashboard_auth.pop(nonce, None)
-        return jsonify({"status": "cancelled", "msg": "Discord link cancelled."})
+    pending_dashboard_auth.pop(nonce, None)
+    return jsonify({"status": "cancelled", "msg": "Discord link cancelled."})
+
+
+@dashboard_bp.route('/api/dashboard/tse_status', methods=['GET'])
+def dashboard_tse_status():
+    uid = request.args.get('uid')
+    if not uid or request.args.get('token') != gen_token(uid):
+        return jsonify({"error": "Unauthorized"}), 401
+    event_id = get_active_tse_event_id()
+    team, reward_claimed = get_tse_team_for_user(event_id, uid)
+    return _nocache(jsonify({
+        "event_id": event_id,
+        "team": {
+            "team_id": team["id"],
+            "member_count": len(team["members"]),
+            "members": [m.get("name") or m.get("userId") for m in team["members"]],
+            "orders_completed": len(team.get("orderProgress") or []),
+            "reward_claimed": bool(reward_claimed),
+        } if team else None
+    }))
+
+
+@dashboard_bp.route('/api/dashboard/relaunch_tse_orderboard', methods=['POST'])
+def dashboard_relaunch_tse_orderboard():
+    data = request.json or {}
+    if not verify_session(data):
+        return jsonify({"error": "Unauthorized"}), 401
+    uid = data.get('uid')
+    event_id = int(data.get('event_id') or 0) or get_active_tse_event_id()
+    team = relaunch_tse_orderboard(event_id, uid)
+    team_id = team['id']
+    return jsonify({
+        "msg": f"Fresh Team Orderboard #{team_id} launched! Reopen the Team Orderboard in-game (or restart) to start.",
+        "team_id": team_id,
+        "event_id": event_id,
+    })
 
 
 @dashboard_bp.route('/api/dashboard/request_tse_party', methods=['POST'])
@@ -785,37 +751,17 @@ def dashboard_request_tse_party():
         return jsonify({"error": "Unauthorized"}), 401
     uid = data.get('uid')
     message = (data.get('message') or '').strip()[:200]
-    event_id = int(data.get('event_id') or 0)
-
-    # Auto-detect active TSE event from definitions.json if not provided
-    if not event_id and os.path.exists(DEFINITIONS_PATH):
-        try:
-            import time
-            now = int(time.time())
-            with open(DEFINITIONS_PATH, 'r', encoding='utf-8') as f:
-                defs = json.load(f)
-            events = defs.get('timedSocialEventDefinitions', [])
-            for ev in events:
-                if int(ev.get('startTime', 0)) <= now <= int(ev.get('finishTime', 0)):
-                    event_id = int(ev.get('id', 0))
-                    break
-            if not event_id and events:
-                event_id = int(events[0].get('id', 1))
-        except Exception:
-            pass
-    if not event_id:
-        event_id = 1
-
-    from utils.db import get_tse_team_for_user, create_tse_team_for_user, create_tse_party_request
+    event_id = int(data.get('event_id') or 0) or get_active_tse_event_id()
     team, _ = get_tse_team_for_user(event_id, uid)
     if not team:
         team, _ = create_tse_team_for_user(event_id, uid)
-
     team_id = team['id']
-    req_id, created = create_tse_party_request(event_id, team_id, uid, message)
-    if created:
-        return jsonify({"msg": f"Party request #{team_id} posted! Discord players can now join your Social Event team.", "team_id": team_id, "event_id": event_id})
-    return jsonify({"msg": f"Party request for team #{team_id} is already open!", "team_id": team_id, "event_id": event_id})
+    _, created = create_tse_party_request(event_id, team_id, uid, message)
+    msg = (
+        f"Party request #{team_id} posted! Discord players can now join your Social Event team."
+        if created else f"Party request for team #{team_id} is already open!"
+    )
+    return jsonify({"msg": msg, "team_id": team_id, "event_id": event_id})
 
 
 def _verify_discord_dash(discord_id, discord_token):
@@ -825,23 +771,11 @@ def _verify_discord_dash(discord_id, discord_token):
 @dashboard_bp.route('/api/dashboard/discord_account', methods=['GET'])
 def dashboard_discord_account():
     discord_id = request.args.get('discord_id', '').strip()
-    discord_token = request.args.get('discord_token', '').strip()
-    if not _verify_discord_dash(discord_id, discord_token):
+    if not _verify_discord_dash(discord_id, request.args.get('discord_token', '').strip()):
         return jsonify({"error": "Unauthorized"}), 401
-
-    from utils.db import get_discord_account_details
     details = get_discord_account_details(discord_id)
     if not details:
-        return jsonify({
-            "linked": False,
-            "master_uid": None,
-            "token": None,
-            "linked_uids": [],
-            "devices": [],
-            "active_session": None,
-            "stats": None,
-        })
-
+        return jsonify({"linked": False, "master_uid": None, "token": None, "linked_uids": [], "devices": [], "active_session": None, "stats": None})
     return jsonify({
         "linked": True,
         "master_uid": details["master_uid"],
@@ -857,22 +791,18 @@ def dashboard_discord_account():
 def dashboard_discord_link_uid():
     data = request.json or {}
     discord_id = str(data.get('discord_id') or '').strip()
-    discord_token = str(data.get('discord_token') or '').strip()
-    if not _verify_discord_dash(discord_id, discord_token):
+    if not _verify_discord_dash(discord_id, str(data.get('discord_token') or '').strip()):
         return jsonify({"error": "Unauthorized"}), 401
-
     target_uid = str(data.get('target_uid') or '').strip()
-    password = str(data.get('password') or '')
-    keep_save_of = str(data.get('keep_save_of') or 'ask')
-    discord_username = str(data.get('discord_username') or '')
-    discord_avatar = str(data.get('discord_avatar') or '')
-
     if not target_uid:
         return jsonify({"error": "Please enter a UID."}), 400
-
-    from utils.db import link_uid_to_discord_account
     ok, status, info = link_uid_to_discord_account(
-        discord_id, discord_username, discord_avatar, target_uid, password=password, keep_save_of=keep_save_of
+        discord_id,
+        str(data.get('discord_username') or ''),
+        str(data.get('discord_avatar') or ''),
+        target_uid,
+        password=str(data.get('password') or ''),
+        keep_save_of=str(data.get('keep_save_of') or 'ask'),
     )
     if not ok:
         if status == "choose_save":
@@ -883,40 +813,24 @@ def dashboard_discord_link_uid():
             "linked_to_other_discord": "That UID is already linked to a different Discord account.",
         }
         return jsonify({"error": err_map.get(status, f"Could not link UID ({status}).")}), 400
-
     master_uid = info.get("master_uid")
-    return jsonify({
-        "status": status,
-        "master_uid": master_uid,
-        "token": gen_token(master_uid) if master_uid else None,
-        "msg": f"UID {target_uid} is now linked to your shared save!"
-    })
+    return jsonify({"status": status, "master_uid": master_uid, "token": gen_token(master_uid) if master_uid else None, "msg": f"UID {target_uid} is now linked to your shared save!"})
 
 
 @dashboard_bp.route('/api/dashboard/discord_unlink_uid', methods=['POST'])
 def dashboard_discord_unlink_uid():
     data = request.json or {}
     discord_id = str(data.get('discord_id') or '').strip()
-    discord_token = str(data.get('discord_token') or '').strip()
-    if not _verify_discord_dash(discord_id, discord_token):
+    if not _verify_discord_dash(discord_id, str(data.get('discord_token') or '').strip()):
         return jsonify({"error": "Unauthorized"}), 401
-
     target_uid = str(data.get('target_uid') or '').strip()
     if not target_uid:
         return jsonify({"error": "Missing target_uid."}), 400
-
-    from utils.db import unlink_uid_from_discord_account, get_uid_by_discord_id
     ok, status = unlink_uid_from_discord_account(discord_id, target_uid)
     if not ok:
         return jsonify({"error": f"Could not unlink UID ({status})."}), 400
-
     new_master = get_uid_by_discord_id(discord_id)
-    return jsonify({
-        "status": status,
-        "master_uid": new_master,
-        "token": gen_token(new_master) if new_master else None,
-        "msg": f"UID {target_uid} unlinked from your Discord account."
-    })
+    return jsonify({"status": status, "master_uid": new_master, "token": gen_token(new_master) if new_master else None, "msg": f"UID {target_uid} unlinked from your Discord account."})
 
 
 @dashboard_bp.route('/api/dashboard/discord_release_session', methods=['POST'])
@@ -924,17 +838,11 @@ def dashboard_discord_release_session():
     data = request.json or {}
     uid = data.get('uid')
     discord_id = str(data.get('discord_id') or '').strip()
-    discord_token = str(data.get('discord_token') or '').strip()
-
-    authorized = verify_session(data) or _verify_discord_dash(discord_id, discord_token)
-    if not authorized:
+    if not (verify_session(data) or _verify_discord_dash(discord_id, str(data.get('discord_token') or '').strip())):
         return jsonify({"error": "Unauthorized"}), 401
-
-    from utils.db import release_device_session, get_uid_by_discord_id
     target = uid or (get_uid_by_discord_id(discord_id) if discord_id else None)
     if not target:
         return jsonify({"error": "No save linked."}), 404
-
     release_device_session(target)
     return jsonify({"msg": "Active device session lock released! You can now log in from another device."})
 

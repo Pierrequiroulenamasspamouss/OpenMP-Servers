@@ -1,23 +1,34 @@
-from flask import Blueprint, request, jsonify, current_app, render_template
+from flask import Blueprint, request, jsonify, redirect, render_template
+from datetime import datetime, timedelta
 import uuid
 import os
-import random
 import json
 import time
 import requests
-from utils.db import player_exists, link_discord_to_player, get_uid_by_discord_id
 from urllib.parse import quote
 from config import Config
+from utils.db import (
+    player_exists, get_uid_by_discord_id, primary_uid, resolve_master_uid,
+    get_db_connection, link_discord_direct, get_player_island_stats,
+    check_and_acquire_device_session, record_player_device,
+)
 
 PENDING_DISCORD_TTL_SECONDS = 3600  # 1 hour
 
 user_bp = Blueprint('user', __name__)
-
-# Cache to store Discord profiles between browser authentication and game-side linking
-# Key: Game UID (from state), Value: Discord Profile Dict
 pending_discord_logins = {}
-# Cache for Dashboard Discord OAuth flows (keyed by nonce)
 pending_dashboard_auth = {}
+
+
+def _pop_pending_discord_profile(user_id, external_id=""):
+    raw = pending_discord_logins.pop(user_id, None)
+    profile = raw['profile'] if isinstance(raw, dict) and 'profile' in raw else (raw or {})
+    if not profile and external_id:
+        for p_raw in pending_discord_logins.values():
+            p_profile = p_raw['profile'] if isinstance(p_raw, dict) and 'profile' in p_raw else (p_raw or {})
+            if str(p_profile.get('id')) == str(external_id):
+                return p_profile
+    return profile
 
 def _extract_device_info(req, data):
     ua = req.headers.get("User-Agent", "")
@@ -102,29 +113,18 @@ def login():
     master_uid = resolve_master_uid(uid_str, conn)
     social_identities = []
     if master_uid:
-        row = conn.execute("SELECT DISCORD, FACEBOOK, GOOGLE_PLAY FROM players WHERE uid = ?", (master_uid,)).fetchone()
-        if row:
-            if row['DISCORD']:
-                try:
-                    d = json.loads(row['DISCORD'])
-                    social_identities.append({
-                        "id": d.get('id'),
-                        "externalId": d.get('id'),
-                        "userId": uid_str,
-                        "type": 4 # facebook (mocked)
-                    })
-                except: pass
-            if row['FACEBOOK']:
-                # Facebook is mocked as discord in this server
-                try:
-                    f = json.loads(row['FACEBOOK'])
-                    social_identities.append({
-                        "id": f.get('id'),
-                        "externalId": f.get('id'),
-                        "userId": uid_str,
-                        "type": 1 # discord (mocked)
-                    })
-                except: pass
+        row = conn.execute("SELECT DISCORD FROM players WHERE uid = ?", (master_uid,)).fetchone()
+        if row and row['DISCORD']:
+            try:
+                d = json.loads(row['DISCORD'])
+                social_identities.append({
+                    "id": d.get('id'),
+                    "externalId": d.get('id'),
+                    "userId": uid_str,
+                    "type": 4 # facebook (mocked)
+                })
+            except Exception:
+                pass
     conn.close()
 
     return jsonify({
@@ -215,28 +215,9 @@ def link_identity(user_id):
     
     # No conflict — link normally
     if identity_type in ['discord', 'facebook'] and external_id:
-        # Try to get extra info from pending cache
-        raw = pending_discord_logins.get(user_id, {})
-        profile = raw['profile'] if isinstance(raw, dict) and 'profile' in raw else raw
-        if not profile and external_id:
-            # Fallback: find any pending login for this discord ID
-            for p_uid, p_raw in pending_discord_logins.items():
-                p_profile = p_raw['profile'] if isinstance(p_raw, dict) and 'profile' in p_raw else p_raw
-                if str(p_profile.get('id')) == str(external_id):
-                    profile = p_profile
-                    break
-        
-        discord_username = profile.get('username', '')
-        discord_avatar = profile.get('avatar', '')
-        
-        from utils.db import link_discord_direct
-        link_discord_direct(master_uid, external_id, discord_username, discord_avatar, force=False)
-        
-        # Clean up cache
-        if user_id in pending_discord_logins:
-            del pending_discord_logins[user_id]
+        profile = _pop_pending_discord_profile(user_id, external_id)
+        link_discord_direct(master_uid, external_id, profile.get('username', ''), profile.get('avatar', ''), force=False)
     
-    from utils.db import primary_uid
     return jsonify({
         "userId": primary_uid(user_id),
         "externalId": data.get('externalId', 'mock_external_id'),
@@ -246,190 +227,77 @@ def link_identity(user_id):
 
 @user_bp.route('/rest/v2/user/<user_id>/identity/<anon_id>', methods=['POST'])
 def relink_identity_forward(user_id, anon_id):
-    """
-    Forward re-link: The current player (user_id) takes over the linked account's data.
-    The Discord link moves from the conflict user (toUserId) to this player.
-    Expects AccountReLinkRequest: { "toUserId": "...", "identityType": "...", "externalId": "...", "credentials": "..." }
-    """
-    from utils.db import resolve_master_uid, get_db_connection, get_player_data
-    try:
-        data = request.get_json(force=True, silent=True) or {}
-    except Exception:
-        data = {}
-    
+    """Forward re-link: current player takes over the linked account's data."""
+    data = request.get_json(force=True, silent=True) or {}
     to_user_id = data.get('toUserId', '')
     external_id = data.get('externalId', '')
     identity_type = data.get('identityType', 'discord')
-    
     print(f"[RELINK-FORWARD] User {user_id} wants to take over account from {to_user_id} (Discord: {external_id})")
     
     conn = get_db_connection()
-    
-    # Resolve both UIDs
     current_master = resolve_master_uid(user_id, conn) or str(user_id)
     conflict_master = resolve_master_uid(to_user_id, conn) or str(to_user_id)
     
     if conflict_master and conflict_master != current_master:
-        # 1. Update the master record's Discord data to include the new UID
-        conflict_row = conn.execute("SELECT DISCORD, FACEBOOK, GOOGLE_PLAY FROM players WHERE uid = ?", (conflict_master,)).fetchone()
-        
-        # We'll update the 'uids' list in the relevant social identity column
-        col_to_update = 'DISCORD' if identity_type == 'discord' else ('FACEBOOK' if identity_type == 'facebook' else None)
-        
-        if col_to_update and conflict_row[col_to_update]:
+        conflict_row = conn.execute("SELECT DISCORD FROM players WHERE uid = ?", (conflict_master,)).fetchone()
+        if identity_type in ('discord', 'facebook') and conflict_row and conflict_row['DISCORD']:
             try:
-                d = json.loads(conflict_row[col_to_update])
+                d = json.loads(conflict_row['DISCORD'])
                 uids = set(d.get('uids', []))
-                # Add current user's UID and any other UIDs it was master of
-                for u in current_master.split(','):
+                for u in (*current_master.split(','), *user_id.split(',')):
                     uids.add(u.strip())
-                for u in user_id.split(','):
-                    uids.add(u.strip())
-                    
-                d['uids'] = sorted(list(uids))
-                new_social_data = json.dumps(d)
-                conn.execute(f"UPDATE players SET {col_to_update} = ?, last_updated = CURRENT_TIMESTAMP WHERE uid = ?", (new_social_data, conflict_master))
-            except:
+                d['uids'] = sorted(uids)
+                conn.execute("UPDATE players SET DISCORD = ?, last_updated = CURRENT_TIMESTAMP WHERE uid = ?", (json.dumps(d), conflict_master))
+            except Exception:
                 pass
-        
-        # 2. Delete the current player's separate row
-        if current_master != conflict_master:
-            conn.execute("DELETE FROM players WHERE uid = ?", (current_master,))
-        
+        conn.execute("DELETE FROM players WHERE uid = ?", (current_master,))
         conn.commit()
         print(f"[RELINK-FORWARD] Merged UID {user_id} into master record {conflict_master}")
-    
     conn.close()
-    
-    # Return UserIdentity so the client can reload with a single valid UID (first UID only)
-    from utils.db import primary_uid
-    return jsonify({
-        "userId": primary_uid(conflict_master),
-        "externalId": external_id,
-        "type": identity_type,
-        "id": external_id
-    })
+    return jsonify({"userId": primary_uid(conflict_master), "externalId": external_id, "type": identity_type, "id": external_id})
+
 
 @user_bp.route('/rest/v2/user/<user_id>/identity/<anon_id>/reverseLink', methods=['POST'])
 def relink_identity_reverse(user_id, anon_id):
-    """
-    Reverse re-link: The current player (user_id) keeps their own data.
-    The Discord link stays on the conflict user; current player remains unlinked.
-    Expects AccountReLinkRequest: { "toUserId": "...", "identityType": "...", "externalId": "...", "credentials": "..." }
-    """
-    try:
-        data = request.get_json(force=True, silent=True) or {}
-    except Exception:
-        data = {}
-    
+    """Reverse re-link: current player keeps their own data and takes the Discord link."""
+    data = request.get_json(force=True, silent=True) or {}
     to_user_id = data.get('toUserId', '')
     external_id = data.get('externalId', '')
     identity_type = data.get('identityType', 'discord')
-    
     print(f"[RELINK-REVERSE] User {user_id} keeps their data. Discord moves from {to_user_id} to {user_id}")
     
-    if identity_type in ['discord', 'facebook']:
-        from utils.db import resolve_master_uid, get_db_connection
     conn = get_db_connection()
-    
-    # 1. Unlink from conflict user
     conflict_master = resolve_master_uid(to_user_id, conn) or str(to_user_id)
-    conn.execute(
-        "UPDATE players SET DISCORD = '', discord_username = '', discord_avatar = '', last_updated = CURRENT_TIMESTAMP WHERE uid = ?",
-        (conflict_master,)
-    )
-    
-    # 2. Link to current user
+    conn.execute("UPDATE players SET DISCORD = '', discord_username = '', discord_avatar = '', last_updated = CURRENT_TIMESTAMP WHERE uid = ?", (conflict_master,))
     master_uid = resolve_master_uid(user_id, conn) or str(user_id)
-    discord_json = json.dumps({"id": external_id, "uids": [str(user_id)]})
-    
-    # Get extra info if available
-    raw = pending_discord_logins.get(user_id, {})
-    profile = raw['profile'] if isinstance(raw, dict) and 'profile' in raw else raw
-    discord_username = profile.get('username', '')
-    discord_avatar = profile.get('avatar', '')
-    
+    profile = _pop_pending_discord_profile(user_id, external_id)
     conn.execute(
         "UPDATE players SET DISCORD = ?, discord_username = ?, discord_avatar = ?, last_updated = CURRENT_TIMESTAMP WHERE uid = ?",
-        (discord_json, discord_username, discord_avatar, master_uid)
+        (json.dumps({"id": external_id, "uids": [str(user_id)]}), profile.get('username', ''), profile.get('avatar', ''), master_uid),
     )
-    
     conn.commit()
     conn.close()
-    
-    # Clean up cache
-    if user_id in pending_discord_logins:
-        del pending_discord_logins[user_id]
-    
-    # Just return success so the client knows to keep the current session.
-    from utils.db import primary_uid
-    return jsonify({
-        "userId": primary_uid(user_id),
-        "externalId": external_id,
-        "type": identity_type,
-        "id": external_id
-    })
+    return jsonify({"userId": primary_uid(user_id), "externalId": external_id, "type": identity_type, "id": external_id})
+
 
 @user_bp.route('/rest/v2/user/<user_id>/discord/unlink', methods=['POST'])
 def unlink_discord(user_id):
-    """
-    Unlinks Discord from a player account, keeping the player's progress intact.
-    The player row remains with their UID, but DISCORD data is cleared.
-    """
-    from utils.db import resolve_master_uid, get_db_connection
-    
+    """Unlinks Discord from a player account, keeping progress intact."""
     master_uid = resolve_master_uid(user_id) or str(user_id)
     print(f"[IDENTITY] UNLINKING Discord from user {master_uid}")
-    
     conn = get_db_connection()
-    
-    # Get current Discord data for logging
-    row = conn.execute("SELECT DISCORD, discord_username FROM players WHERE uid = ?", (master_uid,)).fetchone()
-    if row and row['DISCORD']:
-        print(f"[IDENTITY] Removing Discord link: {row['discord_username']} from {master_uid}")
-    
-    # Clear Discord fields but keep the player row and all progress
-    # If UID was consolidated (comma-separated), split it back to just the requesting user's ID
-    conn.execute(
-        "UPDATE players SET DISCORD = '', discord_username = '', discord_avatar = '', last_updated = CURRENT_TIMESTAMP WHERE uid = ?",
-        (master_uid,)
-    )
-    
-    # If the UID was a consolidated comma-separated list, we trim it to just this user
+    conn.execute("UPDATE players SET DISCORD = '', discord_username = '', discord_avatar = '', last_updated = CURRENT_TIMESTAMP WHERE uid = ?", (master_uid,))
     if ',' in master_uid:
-        # Keep only the requesting user's ID
-        conn.execute(
-            "UPDATE players SET uid = ?, ID = ? WHERE uid = ?",
-            (str(user_id), str(user_id), master_uid)
-        )
-        print(f"[IDENTITY] Trimmed consolidated UID from {master_uid} to {user_id}")
-    
+        conn.execute("UPDATE players SET uid = ? WHERE uid = ?", (str(user_id), master_uid))
     conn.commit()
     conn.close()
-    
-    from utils.db import primary_uid
     return jsonify({"success": True, "userId": primary_uid(user_id)})
+
 
 @user_bp.route('/token', methods=['POST'])
 def get_dcn_token():
-    """
-    Mocks the DCN token endpoint.
-    Expects json with app_token.
-    Returns Token and Expires_In.
-    """
-    from datetime import datetime, timedelta
-    
-    # Mock token valid for 24 hours
-    expires_at = datetime.now() + timedelta(hours=24)
-    # The client expects ISO format that .NET can parse
-    expires_str = expires_at.strftime('%Y-%m-%dT%H:%M:%S')
-    
-    print(f"[DCN] Token requested. Returning mock token.")
-    
-    return jsonify({
-        "Token": "mock_dcn_token_12345",
-        "Expires_In": expires_str
-    })
+    expires_str = (datetime.now() + timedelta(hours=24)).strftime('%Y-%m-%dT%H:%M:%S')
+    return jsonify({"Token": "mock_dcn_token_12345", "Expires_In": expires_str})
 
 # --- DISCORD LIVE LOGIN ---
 def get_discord_config():
@@ -448,14 +316,13 @@ def get_discord_redirect_uri(request):
     return config.get('DISCORD_REDIRECT_URI')
 
 @user_bp.route('/auth/discord/login', methods=['GET'])
+@user_bp.route('/auth/facebook/login', methods=['GET'])
 def discord_login():
     config = get_discord_config()
     client_id = config.get('DISCORD_CLIENT_ID')
     redirect_uri = get_discord_redirect_uri(request)
-    
     if not redirect_uri or not client_id:
         return "Discord config not set properly", 500
-    
     if isinstance(redirect_uri, bytes):
         redirect_uri = redirect_uri.decode('utf-8')
     
@@ -464,25 +331,16 @@ def discord_login():
     token = request.args.get('token', '').strip()
 
     if mode in ('dashboard_login', 'dashboard_link'):
-        if mode == 'dashboard_link':
-            if not uid or token != f"tok_{uid}":
-                return "Unauthorized dashboard link request", 401
-        nonce = uuid.uuid4().hex
-        state_val = quote(f"dash|{mode}|{nonce}|{uid}")
+        if mode == 'dashboard_link' and (not uid or token != f"tok_{uid}"):
+            return "Unauthorized dashboard link request", 401
+        state_val = quote(f"dash|{mode}|{uuid.uuid4().hex}|{uid}")
     else:
         state_val = quote(uid)
     
-    auth_url = (
-        f"https://discord.com/api/oauth2/authorize"
-        f"?client_id={client_id}"
-        f"&redirect_uri={quote(redirect_uri)}"
-        f"&response_type=code"
-        f"&scope=identify"
-        f"&state={state_val}"
+    return redirect(
+        f"https://discord.com/api/oauth2/authorize?client_id={client_id}"
+        f"&redirect_uri={quote(redirect_uri)}&response_type=code&scope=identify&state={state_val}"
     )
-    
-    from flask import redirect
-    return redirect(auth_url)
 
 @user_bp.route('/auth/discord/callback', methods=['GET'])
 def discord_callback():
@@ -535,109 +393,53 @@ def discord_callback():
         discord_username = user_profile.get('username', '')
         discord_avatar = user_profile.get('avatar', '')
 
-        from utils.db import link_discord_direct, get_player_island_stats, get_db_connection
-        from flask import redirect
-
+        entry = {
+            "ts": time.time(),
+            "mode": mode,
+            "discord_id": str(discord_id),
+            "discord_username": discord_username,
+            "discord_avatar": discord_avatar,
+        }
         if mode == 'dashboard_login':
             master_uid = get_uid_by_discord_id(discord_id)
+            stats = None
             if master_uid:
-                # Refresh username/avatar
                 link_discord_direct(master_uid, discord_id, discord_username, discord_avatar, force=False)
                 stats = get_player_island_stats(master_uid)
-                pending_dashboard_auth[nonce] = {
-                    "ts": time.time(),
-                    "mode": "dashboard_login",
-                    "status": "ok",
-                    "discord_session": True,
-                    "discord_id": str(discord_id),
-                    "discord_token": f"tok_discord_{discord_id}",
-                    "uid": master_uid,
-                    "token": f"tok_{master_uid}",
-                    "name": stats["name"] if stats else (discord_username or "Player"),
-                    "secured": stats["has_password"] if stats else False,
-                    "discord_username": discord_username,
-                    "discord_avatar": discord_avatar,
-                }
-            else:
-                pending_dashboard_auth[nonce] = {
-                    "ts": time.time(),
-                    "mode": "dashboard_login",
-                    "status": "ok",
-                    "discord_session": True,
-                    "discord_id": str(discord_id),
-                    "discord_token": f"tok_discord_{discord_id}",
-                    "uid": None,
-                    "token": None,
-                    "name": discord_username or "Discord User",
-                    "secured": False,
-                    "discord_username": discord_username,
-                    "discord_avatar": discord_avatar,
-                }
-            return redirect(f"/dashboard?discord_auth={nonce}")
-
+            entry.update({
+                "status": "ok",
+                "discord_session": True,
+                "discord_token": f"tok_discord_{discord_id}",
+                "uid": master_uid,
+                "token": f"tok_{master_uid}" if master_uid else None,
+                "name": stats["name"] if stats else (discord_username or ("Player" if master_uid else "Discord User")),
+                "secured": stats["has_password"] if stats else False,
+            })
         elif mode == 'dashboard_link':
             ok, status_code, info = link_discord_direct(uid, discord_id, discord_username, discord_avatar, force=False)
             if ok:
-                pending_dashboard_auth[nonce] = {
-                    "ts": time.time(),
-                    "mode": "dashboard_link",
-                    "status": status_code,
-                    "uid": info.get("uid", uid),
-                    "token": f"tok_{info.get('uid', uid)}",
-                    "discord_id": str(discord_id),
-                    "discord_username": discord_username,
-                    "discord_avatar": discord_avatar,
-                }
+                linked_uid = info.get("uid", uid)
+                entry.update({"status": status_code, "uid": linked_uid, "token": f"tok_{linked_uid}"})
             elif status_code == "discord_used_elsewhere":
                 conflict_uid = info.get("conflict_uid")
-                pending_dashboard_auth[nonce] = {
-                    "ts": time.time(),
-                    "mode": "dashboard_link",
+                entry.update({
                     "status": "conflict",
                     "uid": uid,
                     "token": f"tok_{uid}",
                     "conflict_uid": conflict_uid,
                     "conflict_stats": get_player_island_stats(conflict_uid),
                     "current_stats": get_player_island_stats(uid),
-                    "discord_id": str(discord_id),
-                    "discord_username": discord_username,
-                    "discord_avatar": discord_avatar,
-                }
+                })
             else:
-                pending_dashboard_auth[nonce] = {
-                    "ts": time.time(),
-                    "mode": "dashboard_link",
-                    "status": status_code,
-                    "uid": uid,
-                    "token": f"tok_{uid}",
-                    "discord_id": str(discord_id),
-                    "discord_username": discord_username,
-                    "discord_avatar": discord_avatar,
-                }
-            return redirect(f"/dashboard?discord_auth={nonce}")
+                entry.update({"status": status_code, "uid": uid, "token": f"tok_{uid}"})
+        pending_dashboard_auth[nonce] = entry
+        return redirect(f"/dashboard?discord_auth={nonce}")
         
-    # 3. Store in pending cache instead of linking immediately
-    # This allows the game to trigger the conflict resolution UI (Save Selection)
-    # the target_uid here is the game UID passed via 'state' (which is 'uid' here)
-    uid = raw_state
-    target_uid = uid if uid else discord_id
+    # 3. Store in pending cache so game can run conflict resolution UI
+    target_uid = raw_state or discord_id
     pending_discord_logins[target_uid] = {"profile": user_profile, "ts": time.time()}
-    
     print(f"[DISCORD] Auth successful for Discord {user_profile.get('username')} ({discord_id}). Pending link for game UID {target_uid}")
-    
-    # Manually serve the completion page to avoid TemplateNotFound issues with Blueprints
-    try:
-        html_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'html', 'login_complete.html'))
-        with open(html_path, 'r', encoding='utf-8') as f:
-            return f.read()
-    except Exception as e:
-        print(f"[ERROR] Failed to read login_complete.html: {e}")
-        return "Login Complete! You can close this window and return to the game."
-
-# --- LEGACY FACEBOOK MOCKS (Redirected to Discord) ---
-@user_bp.route('/auth/facebook/login', methods=['GET'])
-def fb_login():
-    return discord_login()
+    return render_template('login_complete.html')
 
 @user_bp.route('/auth/discord/status', methods=['GET'])
 @user_bp.route('/auth/facebook/status', methods=['GET'])

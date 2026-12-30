@@ -3,13 +3,12 @@ from flask import Blueprint, request, jsonify, send_file, current_app, redirect,
 import os
 import json
 from config import Config
-from utils.profile import generate_new_player_profile
 from utils.db import (
-    update_player_in_db, get_db_connection, init_db, get_player_data,
-    get_uid_by_discord_id, resolve_master_uid, get_player_event_flags, LEADERBOARD_JSON_PATH,
+    ALL_TARGET_UNLOCK_IDS, update_player_in_db, get_player_data,
+    get_player_event_flags,
     get_tse_team_for_user, create_tse_team_for_user, save_tse_order_progress,
     claim_tse_reward, join_tse_team, leave_tse_team, get_tse_team_by_id,
-    get_tse_invitations, create_tse_invitation, reject_tse_invitation
+    get_tse_invitations, create_tse_invitation
 )
 
 game_bp = Blueprint('game', __name__)
@@ -18,8 +17,6 @@ game_bp = Blueprint('game', __name__)
 SERVER_DIR = str(Config.BASE_DIR)
 VIDEO_PATH = os.path.join(SERVER_DIR, "assets", "video.mp4")
 INTRO_VIDEO_PATH = os.path.join(SERVER_DIR, "assets", "intro.mp4")
-DEFINITIONS_PATH = Config.DEFINITIONS_PATH
-CONFIG_PATH = os.path.join(SERVER_DIR, "data", "config.json")
 MANIFEST_PATH = os.path.join(SERVER_DIR, "DLC_Manifest.json")
 MARKETPLACE_PATH = os.path.join(SERVER_DIR, "marketplace", "marketplace.json")
 DLC_DIR = os.path.join(SERVER_DIR, "DLC")
@@ -119,97 +116,28 @@ def get_gamestate(user_id):
         update_player_in_db(user_id, new_profile)
         profile = new_profile
     if profile:
-        from utils.db import get_player_event_flags
+        from utils.db import get_player_event_flags, sync_christmas_event_item, sync_limited_building_unlocks
         event_flags = get_player_event_flags(user_id)
 
-        # Process Christmas Event: patch SpecialEventItem 110000 into INVENTORY
-        # (PlayerData.DeserializeProperty only handles "INVENTORY", not "INSTANCES")
-        inventory = profile.get("inventory", [])
-        if isinstance(inventory, str):
-            try: inventory = json.loads(inventory)
-            except: inventory = []
-        if not isinstance(inventory, list):
-            inventory = []
+        # Patch SpecialEventItem 110000 into INVENTORY
+        profile["inventory"] = sync_christmas_event_item(
+            profile.get("inventory", []),
+            active=event_flags.get("christmas_event_active"),
+            highest_ftue_level=profile.get("highestFtueLevel", 0),
+        )
 
-        # Remove any existing 110000 / SpecialEventItem entry to avoid duplicates
-        inventory = [
-            i for i in inventory
-            if not (
-                isinstance(i, dict) and (
-                    i.get("Definition") == 110000 or
-                    i.get("ID") == 99001100 or
-                    "SpecialEventItem" in str(i.get("$type"))
-                )
-            )
-        ]
-
-        is_ftue_completed = int(profile.get("highestFtueLevel", 0) or 0) >= 999999
-        if event_flags.get("christmas_event_active") and is_ftue_completed:
-            inventory.append({
-                "$type": "Kampai.Game.SpecialEventItem, Assembly-CSharp",
-                "Definition": 110000,
-                "ID": 99001100,
-                "HasEnded": False
-            })
-        else:
-            inventory.append({
-                "$type": "Kampai.Game.SpecialEventItem, Assembly-CSharp",
-                "Definition": 110000,
-                "ID": 99001100,
-                "HasEnded": True
-            })
-
-        profile["inventory"] = inventory
-
-        # Also clear any instances list that may confuse the client (keep it as-is for other data)
-        # Remove 110000 from instances if present (redundant and skipped by deserializer anyway)
+        # Remove 110000 from instances if present (redundant and skipped by deserializer)
         raw_instances = profile.get("instances", profile.get("items", []))
         if isinstance(raw_instances, list):
             raw_instances = [i for i in raw_instances if not (isinstance(i, dict) and i.get("Definition") == 110000)]
             if "instances" in profile: profile["instances"] = raw_instances
             if "items" in profile: profile["items"] = raw_instances
 
-        # 2. Process Limited Buildings Unlocks per-player
-        all_target_unlock_ids = set(range(4101, 4106)) | set(range(4201, 4217)) | {
-            3113, 1000009345, 1000010729, 1000010970, 1000011021, 1000011117,
-            1000011349, 1000011652, 1000011700, 1000011706, 1000012546,
-            1000012942, 1000012966, 1000012972, 1000012978, 1000012984,
-            1000021206, 1000021207, 1000021208, 1000021209, 1000021210,
-            1000021211, 1000021212, 1000021213, 1000021214, 1000021215,
-            1000021216, 1000021217, 1000021218, 1000021219, 1000021220, 1000021221
-        }
-
-        unlocks_list = profile.get("unlocks", [])
-        if isinstance(unlocks_list, str):
-            try: unlocks_list = json.loads(unlocks_list)
-            except: unlocks_list = []
-        if not isinstance(unlocks_list, list):
-            unlocks_list = []
-
-        existing_unlock_ids = set()
-        for u in unlocks_list:
-            if isinstance(u, dict):
-                if "defID" in u: existing_unlock_ids.add(u["defID"])
-                if "ReferencedDefinitionID" in u: existing_unlock_ids.add(u["ReferencedDefinitionID"])
-                if "ID" in u: existing_unlock_ids.add(u["ID"])
-
-        if event_flags.get("limited_buildings_unlocked"):
-            for u_id in all_target_unlock_ids:
-                if u_id not in existing_unlock_ids:
-                    unlocks_list.append({
-                        "defID": u_id,
-                        "quantity": 1,
-                        "ReferencedDefinitionID": u_id,
-                        "Quantity": 1,
-                        "ID": u_id
-                    })
-        else:
-            unlocks_list = [
-                u for u in unlocks_list
-                if isinstance(u, dict) and u.get("defID") not in all_target_unlock_ids and u.get("ReferencedDefinitionID") not in all_target_unlock_ids and u.get("ID") not in all_target_unlock_ids
-            ]
-
-        profile["unlocks"] = unlocks_list
+        # Synchronize Limited Buildings Unlocks per-player
+        profile["unlocks"] = sync_limited_building_unlocks(
+            profile.get("unlocks", []),
+            enabled=bool(event_flags.get("limited_buildings_unlocked")),
+        )
 
         json_str = json.dumps(profile, ensure_ascii=False, separators=(',', ':'))
         # DEBUG: find HasEnded snippet in outgoing JSON
@@ -236,60 +164,17 @@ def save_gamestate(user_id):
             
         print(f"[GAME] SAVING PROFILE for user {user_id} to database")
         try:
-            from utils.db import ALL_TARGET_UNLOCK_IDS, extract_id
+            from utils.db import sync_christmas_event_item, sync_limited_building_unlocks
             event_flags = get_player_event_flags(user_id)
-            unlocks_list = player_data.get("unlocks") or []
-            if isinstance(unlocks_list, list):
-                if event_flags.get("limited_buildings_unlocked"):
-                    existing_ids = set()
-                    for u in unlocks_list:
-                        if isinstance(u, dict):
-                            for k in ("defID", "ReferencedDefinitionID", "ID", "id"):
-                                eid = extract_id(u.get(k))
-                                if eid is not None:
-                                    existing_ids.add(eid)
-                        else:
-                            eid = extract_id(u)
-                            if eid is not None:
-                                existing_ids.add(eid)
-                    for u_id in ALL_TARGET_UNLOCK_IDS:
-                        if u_id not in existing_ids:
-                            unlocks_list.append({
-                                "defID": u_id,
-                                "quantity": 1,
-                                "ReferencedDefinitionID": u_id,
-                                "Quantity": 1,
-                                "ID": u_id
-                            })
-                else:
-                    def is_target_unlock(u):
-                        if isinstance(u, dict):
-                            for k in ("defID", "ReferencedDefinitionID", "ID", "id"):
-                                if extract_id(u.get(k)) in ALL_TARGET_UNLOCK_IDS:
-                                    return True
-                            return False
-                        return extract_id(u) in ALL_TARGET_UNLOCK_IDS
-                    unlocks_list = [u for u in unlocks_list if not is_target_unlock(u)]
-                player_data["unlocks"] = unlocks_list
-            # Patch SpecialEventItem 110000 in INVENTORY (not instances — PlayerData only reads inventory)
-            inventory = player_data.get("inventory") or []
-            if isinstance(inventory, list):
-                inventory = [
-                    i for i in inventory
-                    if not (
-                        isinstance(i, dict) and (
-                            i.get("Definition") == 110000 or
-                            i.get("ID") == 99001100 or
-                            "SpecialEventItem" in str(i.get("$type"))
-                        )
-                    )
-                ]
-                is_ftue_completed = int(player_data.get("highestFtueLevel", 0) or 0) >= 999999
-                if event_flags.get("christmas_event_active") and is_ftue_completed:
-                    inventory.append({"$type": "Kampai.Game.SpecialEventItem, Assembly-CSharp", "Definition": 110000, "ID": 99001100, "HasEnded": False})
-                else:
-                    inventory.append({"$type": "Kampai.Game.SpecialEventItem, Assembly-CSharp", "Definition": 110000, "ID": 99001100, "HasEnded": True})
-                player_data["inventory"] = inventory
+            player_data["unlocks"] = sync_limited_building_unlocks(
+                player_data.get("unlocks") or [],
+                enabled=bool(event_flags.get("limited_buildings_unlocked")),
+            )
+            player_data["inventory"] = sync_christmas_event_item(
+                player_data.get("inventory") or [],
+                active=event_flags.get("christmas_event_active"),
+                highest_ftue_level=player_data.get("highestFtueLevel", 0),
+            )
             # Clear pending transactions so stuck client purchases are not persisted
             player_data["pendingTransactions"] = []
             update_player_in_db(user_id, player_data)
@@ -333,7 +218,7 @@ def get_leaderboard():
         init_db() # Ensure DB exists
         conn = get_db_connection()
         rows = conn.execute('''
-            SELECT uid, PlayerLevel, xp, Time_played as playtime, name, inventory
+            SELECT uid, PlayerLevel, xp, totalAccumulatedGameplayDuration as playtime, name, inventory
             FROM players
         ''').fetchall()
         conn.close()
@@ -413,24 +298,6 @@ def reset_gamestate(user_id):
     return jsonify({"success": True})
 @game_bp.route('/contents/featured', methods=['GET'])
 def get_featured_contents():
-    from utils.db import is_nopromo_user
-    user_id = request.args.get('user_id') or request.args.get('uid') or request.headers.get('X-SWRVE-ID')
-    
-    if user_id and is_nopromo_user(user_id):
-        print(f"[GAME] Restricted user {user_id} requesting featured content - Returning expired one", flush=True)
-        return jsonify({
-            "id": 0,
-            "title": "Expired Content",
-            "description": "None",
-            "type": "featured",
-            "mime_type": "text/html",
-            "created_at": "2000-01-01T00:00:00Z",
-            "updated_at": "2000-01-01T00:00:00Z",
-            "expires_in": "2000-01-01T00:00:00Z",
-            "urls": { "html5": request.host_url },
-            "featured": False
-        })
-
     print("[GAME] REQUESTING FEATURED CONTENTS", flush=True)
     return jsonify({
         "id": 1,

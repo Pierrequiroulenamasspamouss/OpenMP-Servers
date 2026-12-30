@@ -13,17 +13,20 @@ from utils.db import (
     add_chat_message,
     create_tse_party_request,
     create_tse_team_for_user,
+    get_active_tse_event_id,
     get_chat_messages_since_id,
     get_db_connection,
     get_max_chat_id,
     get_open_tse_party_requests,
     get_pending_discord_party_requests,
+    get_posted_tse_party_requests,
     get_player_island_stats,
     get_tse_team_by_id,
     get_tse_team_for_user,
     get_uid_by_discord_id,
     init_db,
     join_tse_team,
+    leave_tse_team,
     link_discord_direct,
     mark_tse_party_discord_posted,
     resolve_master_uid,
@@ -88,23 +91,6 @@ def parse_island_filters(text: str) -> dict:
     return filters
 
 
-def get_active_tse_event_id() -> int:
-    if os.path.exists(Config.DEFINITIONS_PATH):
-        try:
-            now = int(time.time())
-            with open(Config.DEFINITIONS_PATH, "r", encoding="utf-8") as f:
-                defs = json.load(f)
-            events = defs.get("timedSocialEventDefinitions", [])
-            for ev in events:
-                if int(ev.get("startTime", 0)) <= now <= int(ev.get("finishTime", 0)):
-                    return int(ev.get("id", 1))
-            if events:
-                return int(events[0].get("id", 1))
-        except Exception:
-            pass
-    return 1
-
-
 def build_party_embed(req: dict, team: dict = None) -> discord.Embed:
     members = team.get("members", []) if team else []
     count = len(members)
@@ -132,6 +118,18 @@ def build_party_embed(req: dict, team: dict = None) -> discord.Embed:
 
     embed.set_footer(text=f"Team ID: {req['team_id']} • Use !joinparty {req['team_id']} or click Join Party")
     return embed
+
+
+async def _refresh_party_message(interaction: discord.Interaction, event_id: int, team_id: int, team: dict):
+    is_full = len(team.get("members", [])) >= 4 if team else False
+    req_stub = {"team_id": team_id, "event_id": event_id, "host_name": "Host", "status": "full" if is_full else "open"}
+    if interaction.message and interaction.message.embeds:
+        old_embed = interaction.message.embeds[0]
+        for f in old_embed.fields:
+            if f.name == "Host":
+                req_stub["host_name"] = f.value
+        req_stub["message"] = old_embed.description
+    await interaction.message.edit(embed=build_party_embed(req_stub, team), view=build_party_view(event_id, team_id, is_full))
 
 
 class JoinPartyButton(discord.ui.DynamicItem[discord.ui.Button], template=r"tse_join:(?P<event_id>\d+):(?P<team_id>\d+)"):
@@ -171,24 +169,77 @@ class JoinPartyButton(discord.ui.DynamicItem[discord.ui.Button], template=r"tse_
                 await interaction.response.send_message(f"❌ Could not join party: {err}", ephemeral=True)
             return
 
-        # Update embed & button state
-        is_full = len(team.get("members", [])) >= 4 if team else False
-        req_stub = {"team_id": self.team_id, "event_id": self.event_id, "host_name": "Host", "status": "full" if is_full else "open"}
-        if interaction.message and interaction.message.embeds:
-            old_embed = interaction.message.embeds[0]
-            for f in old_embed.fields:
-                if f.name == "Host":
-                    req_stub["host_name"] = f.value
-            req_stub["message"] = old_embed.description
-
-        new_embed = build_party_embed(req_stub, team)
-        view = discord.ui.View(timeout=None)
-        view.add_item(JoinPartyButton(self.event_id, self.team_id, disabled=is_full))
-        await interaction.message.edit(embed=new_embed, view=view)
+        await _refresh_party_message(interaction, self.event_id, self.team_id, team)
         await interaction.response.send_message(
             f"✅ You joined **Social Event Party #{self.team_id}**! Open the game to play together.",
             ephemeral=True,
         )
+
+
+class LeavePartyButton(discord.ui.DynamicItem[discord.ui.Button], template=r"tse_leave:(?P<event_id>\d+):(?P<team_id>\d+)"):
+    def __init__(self, event_id: int, team_id: int):
+        super().__init__(
+            discord.ui.Button(
+                label="Leave Party",
+                style=discord.ButtonStyle.danger,
+                emoji="🚪",
+                custom_id=f"tse_leave:{event_id}:{team_id}",
+            )
+        )
+        self.event_id = int(event_id)
+        self.team_id = int(team_id)
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match: re.Match[str]):
+        return cls(int(match.group("event_id")), int(match.group("team_id")))
+
+    async def callback(self, interaction: discord.Interaction):
+        discord_id = str(interaction.user.id)
+        player_uid = get_uid_by_discord_id(discord_id)
+        if not player_uid:
+            await interaction.response.send_message(
+                f"❌ Your Discord account isn't linked yet! Use `{Config.DISCORD_COMMAND_PREFIX}link <UID>` first.",
+                ephemeral=True,
+            )
+            return
+
+        team = get_tse_team_by_id(self.team_id)
+        member_ids = [str(m.get("id")) for m in (team.get("members", []) if team else [])]
+        if str(player_uid) not in member_ids:
+            await interaction.response.send_message(
+                f"ℹ️ You aren't currently in **Social Event Party #{self.team_id}**.",
+                ephemeral=True,
+            )
+            return
+
+        leave_tse_team(self.team_id, player_uid)
+        updated_team = get_tse_team_by_id(self.team_id)
+        remaining = updated_team.get("members", []) if updated_team else []
+
+        if len(remaining) == 0:
+            try:
+                if interaction.message:
+                    await interaction.message.delete()
+            except Exception:
+                pass
+            await interaction.response.send_message(
+                f"🚪 You left **Social Event Party #{self.team_id}**. Since no players remained, the party was removed.",
+                ephemeral=True,
+            )
+            return
+
+        await _refresh_party_message(interaction, self.event_id, self.team_id, updated_team)
+        await interaction.response.send_message(
+            f"🚪 You left **Social Event Party #{self.team_id}** (your completed orders on that team were reset).",
+            ephemeral=True,
+        )
+
+
+def build_party_view(event_id: int, team_id: int, is_full: bool) -> discord.ui.View:
+    view = discord.ui.View(timeout=None)
+    view.add_item(JoinPartyButton(event_id, team_id, disabled=is_full))
+    view.add_item(LeavePartyButton(event_id, team_id))
+    return view
 
 
 class KampaiBot(commands.Bot):
@@ -201,10 +252,13 @@ class KampaiBot(commands.Bot):
             help_command=None,
         )
         self.last_chat_id = 0
-        self._bridged_discord_msgs = set()
 
     async def setup_hook(self):
-        self.add_dynamic_items(JoinPartyButton)
+        self.add_dynamic_items(JoinPartyButton, LeavePartyButton)
+        try:
+            await self.tree.sync()
+        except Exception as e:
+            print(f"[DISCORD BOT] Slash command sync warning: {e}", flush=True)
         self.last_chat_id = get_max_chat_id()
         self.poll_global_chat.start()
         self.poll_party_requests.start()
@@ -274,10 +328,62 @@ class KampaiBot(commands.Bot):
                 team = get_tse_team_by_id(req["team_id"])
                 is_full = len(team.get("members", [])) >= 4 if team else False
                 embed = build_party_embed(req, team)
-                view = discord.ui.View(timeout=None)
-                view.add_item(JoinPartyButton(req["event_id"], req["team_id"], disabled=is_full))
+                view = build_party_view(req["event_id"], req["team_id"], is_full)
                 sent = await channel.send(embed=embed, view=view)
                 mark_tse_party_discord_posted(req["id"], sent.id)
+                if not hasattr(self, "_party_embed_cache"):
+                    self._party_embed_cache = {}
+                m_ids = tuple(m.get("id") for m in (team.get("members", []) if team else []))
+                self._party_embed_cache[req["id"]] = (m_ids, req.get("status"), req.get("event_id"), True)
+
+            # Sync existing posted Discord embeds & delete empty or expired party messages
+            if not hasattr(self, "_party_embed_cache"):
+                self._party_embed_cache = {}
+            active_event_id = get_active_tse_event_id()
+            posted = get_posted_tse_party_requests(limit=20)
+            for req in posted:
+                team = get_tse_team_by_id(req["team_id"])
+                members = team.get("members", []) if team else []
+                m_ids = tuple(m.get("id") for m in members)
+                count = len(members)
+                is_expired = (
+                    req.get("status") == "closed"
+                    or count == 0
+                    or (active_event_id > 1 and int(req.get("event_id") or 0) not in (0, active_event_id))
+                )
+                if is_expired:
+                    try:
+                        msg = await channel.fetch_message(int(req["discord_message_id"]))
+                        await msg.delete()
+                    except Exception:
+                        pass
+                    try:
+                        conn = get_db_connection()
+                        conn.execute(
+                            "UPDATE tse_party_requests SET status = 'closed', discord_message_id = '' WHERE id = ?",
+                            (req["id"],),
+                        )
+                        conn.commit()
+                        conn.close()
+                    except Exception:
+                        pass
+                    self._party_embed_cache.pop(req["id"], None)
+                    continue
+
+                effective_status = "full" if count >= 4 else "open"
+                state_key = (m_ids, effective_status, req.get("event_id"), True)
+                if self._party_embed_cache.get(req["id"]) == state_key:
+                    continue
+                try:
+                    msg = await channel.fetch_message(int(req["discord_message_id"]))
+                    req_view = dict(req)
+                    req_view["status"] = effective_status
+                    embed = build_party_embed(req_view, team)
+                    view = build_party_view(req["event_id"], req["team_id"], count >= 4)
+                    await msg.edit(embed=embed, view=view)
+                    self._party_embed_cache[req["id"]] = state_key
+                except Exception:
+                    self._party_embed_cache[req["id"]] = state_key
         except Exception as e:
             print(f"[DISCORD BOT] Party poll error: {e}", flush=True)
 
@@ -490,11 +596,26 @@ async def cmd_unlink(ctx: commands.Context):
         await ctx.send("❌ Failed to unlink account.")
 
 
-@bot.command(name="party")
+async def _send_private(ctx: commands.Context, content: str):
+    """Sends a response visible only to the caller (ephemeral for /slash, DM or auto-deleting for !prefix)."""
+    if ctx.interaction is not None:
+        await ctx.send(content, ephemeral=True)
+        return
+    try:
+        await ctx.message.delete()
+    except Exception:
+        pass
+    try:
+        await ctx.author.send(content)
+    except Exception:
+        await ctx.send(content, delete_after=8)
+
+
+@bot.hybrid_command(name="party", description="Post a Social Event party invite to the party channel")
 async def cmd_party(ctx: commands.Context, *, message: str = ""):
     uid = get_uid_by_discord_id(str(ctx.author.id))
     if not uid:
-        await ctx.send(f"❌ Link your island first with `{Config.DISCORD_COMMAND_PREFIX}link <uid>`!")
+        await _send_private(ctx, f"❌ Link your island first with `{Config.DISCORD_COMMAND_PREFIX}link <uid>`!")
         return
 
     event_id = get_active_tse_event_id()
@@ -505,20 +626,21 @@ async def cmd_party(ctx: commands.Context, *, message: str = ""):
     team_id = team["id"]
     req_id, created = create_tse_party_request(event_id, team_id, uid, message[:200])
     if not created:
-        await ctx.send(f"ℹ️ Your party **#{team_id}** is already listed as open!")
+        await _send_private(ctx, f"ℹ️ Your party **#{team_id}** is already listed as open!")
         return
 
-    # If posted in a different channel than party channel, confirm here; background loop will post to party channel
+    # If posted in a different channel than party channel, confirm privately; background loop will post to party channel
     # Or if no party channel is configured, post right in this channel
     target_channel_id = Config.DISCORD_PARTY_CHANNEL_ID or Config.DISCORD_CHAT_CHANNEL_ID
     if not target_channel_id:
         req = {"id": req_id, "event_id": event_id, "team_id": team_id, "host_uid": uid, "host_name": ctx.author.display_name, "message": message[:200], "status": "open"}
-        view = discord.ui.View(timeout=None)
-        view.add_item(JoinPartyButton(event_id, team_id))
-        sent = await ctx.send(embed=build_party_embed(req, team), view=view)
+        view = build_party_view(event_id, team_id, len(team.get("members", [])) >= 4)
+        sent = await ctx.channel.send(embed=build_party_embed(req, team), view=view)
         mark_tse_party_discord_posted(req_id, sent.id)
+        if ctx.interaction is not None:
+            await ctx.send(f"🎉 Party **#{team_id}** posted!", ephemeral=True)
     else:
-        await ctx.send(f"🎉 Party **#{team_id}** created and queued for the party channel!")
+        await _send_private(ctx, f"🎉 Party **#{team_id}** created and queued for the party channel!")
 
 
 @bot.command(name="joinparty")
@@ -542,9 +664,10 @@ async def cmd_joinparty(ctx: commands.Context, team_id: int):
 
 @bot.command(name="leaderboard", aliases=["top", "lb"])
 async def cmd_leaderboard(ctx: commands.Context):
+    from utils.db import resolve_display_name
     conn = get_db_connection()
     rows = conn.execute(
-        "SELECT uid, name, custom_name, PlayerLevel, xp, Time_played FROM players ORDER BY PlayerLevel DESC, xp DESC LIMIT 10"
+        "SELECT uid, name, custom_name, discord_username, PlayerLevel, xp FROM players ORDER BY PlayerLevel DESC, xp DESC LIMIT 10"
     ).fetchall()
     conn.close()
     if not rows:
@@ -552,7 +675,9 @@ async def cmd_leaderboard(ctx: commands.Context):
         return
     lines = []
     for idx, r in enumerate(rows, 1):
-        display = r["custom_name"] or r["name"] or f"Minion {str(r['uid'])[-4:]}"
+        display = resolve_display_name(
+            r["uid"], name=r["name"], custom_name=r["custom_name"], discord_username=r["discord_username"]
+        )
         lines.append(f"**{idx}. {display}** — Lv. {r['PlayerLevel'] or 1} ({(r['xp'] or 0):,} XP)")
     embed = discord.Embed(title="🏆 Top 10 Islands", description="\n".join(lines), color=discord.Color.gold())
     await ctx.send(embed=embed)

@@ -30,7 +30,6 @@ class Config:
     DEFINITIONS_DIR = BASE_DIR / "data" / "definitions"
     DEFINITIONS_PATH = os.getenv("DEFINITIONS_PATH", str(BASE_DIR / "data" / "definitions.json"))
     PLAYER_DATA_DIR = os.getenv("PLAYER_DATA_DIR", str(BASE_DIR / "player_data"))
-    NOPROMOUSERS_PATH = os.getenv("NOPROMOUSERS_PATH", str(BASE_DIR / "data" / "nopromousers.txt"))
     MARKET_PRICES_PATH = os.getenv("MARKET_PRICES_PATH", str(BASE_DIR / "data" / "market_prices.json"))
     SCHEDULE_PATH = os.getenv("SCHEDULE_PATH", str(BASE_DIR / "data" / "ShopSchedule.json"))
     EMPTY_PLAYER_PATH = os.getenv("EMPTY_PLAYER_PATH", str(BASE_DIR / "data" / "empty_player.json"))

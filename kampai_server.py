@@ -9,7 +9,8 @@ from routes.metrics import metrics_bp
 from routes.sales import sales_bp
 from routes.dashboard import dashboard_bp
 from routes.chat import chat_bp
-from utils.db import init_db, migrate_files_to_db
+from routes.shop import shop_bp
+from utils.db import init_db, check_and_generate_social_events
 
 # Disable verbose logs
 log = logging.getLogger('werkzeug')
@@ -22,8 +23,7 @@ def create_app(port):
     
     # Initialize DB
     init_db()
-    # Migrate any legacy .json files
-    migrate_files_to_db()
+    check_and_generate_social_events()
     
     # CRITICAL: Keep JSON order intact
     app.config['JSON_SORT_KEYS'] = False
@@ -35,6 +35,7 @@ def create_app(port):
     app.register_blueprint(sales_bp)
     app.register_blueprint(dashboard_bp)
     app.register_blueprint(chat_bp)
+    app.register_blueprint(shop_bp)
 
     from flask import request
     @app.before_request

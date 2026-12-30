@@ -44,5 +44,5 @@ class TestDiscordAndSocial(BaseServerTestCase):
         # Verify socials unlinked
         row = self.get_db_row(uid)
         self.assertEqual(row["DISCORD"], "")
-        self.assertEqual(row["FACEBOOK"], "")
-        self.assertEqual(row["GOOGLE_PLAY"], "")
+        self.assertEqual(row["discord_username"], "")
+        self.assertEqual(row["discord_avatar"], "")

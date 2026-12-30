@@ -282,11 +282,13 @@
 
             <!-- Social Event Party (Discord) -->
             <div class="action-card" style="grid-column: span 2;">
-                <h3><i class="fa-brands fa-discord" style="color: #5865F2; margin-right: 8px;"></i>Social Event Party Finder</h3>
-                <p style="font-size: 0.875rem; margin-bottom: 0.75rem;">Looking for teammates for the Timed Social Event? Post an invite to Discord so other players can join your party!</p>
+                <h3><i class="fa-brands fa-discord" style="color: #5865F2; margin-right: 8px;"></i>Social Event Party &amp; Team Orderboard</h3>
+                <p style="font-size: 0.875rem; margin-bottom: 0.5rem;">Post an invite to Discord so other players can join your party, or relaunch a fresh Team Orderboard if yours is finished or stuck.</p>
+                <div id="tse-party-status" style="font-size: 0.85rem; margin-bottom: 0.75rem; padding: 0.5rem 0.75rem; background: rgba(0,0,0,0.08); border-radius: 8px; color: #334155;">Checking current Team Orderboard...</div>
                 <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
                     <input type="text" id="party-msg-input" placeholder="Optional message (e.g. Need 2 active players!)" style="flex: 2; min-width: 220px;">
-                    <button style="flex: 1; min-width: 200px; background: #5865F2; color: white;" onclick="requestTseParty()">Post Party to Discord</button>
+                    <button style="flex: 1; min-width: 180px; background: #5865F2; color: white;" onclick="requestTseParty()">Post Party to Discord</button>
+                    <button style="flex: 1; min-width: 180px; background: #f59e0b; color: white;" onclick="relaunchTseOrderboard()"><i class="fa-solid fa-rotate-right" style="margin-right: 6px;"></i>Relaunch New Orderboard</button>
                 </div>
             </div>
 
@@ -510,6 +512,7 @@
             if (statsBar) statsBar.style.display = 'grid';
             fetchPlayerEventStatus();
             fetchProfileStatus();
+            fetchTseStatus();
         } else {
             if (cardsGrid) cardsGrid.style.display = 'none';
             if (statsBar) statsBar.style.display = 'none';
@@ -754,6 +757,29 @@
         });
     }
 
+    function fetchTseStatus() {
+        if (!currentSession) return;
+        const el = document.getElementById('tse-party-status');
+        if (!el) return;
+        fetch(`/api/dashboard/tse_status?uid=${encodeURIComponent(currentSession.uid)}&token=${encodeURIComponent(currentSession.token)}&_t=${Date.now()}`, { cache: 'no-store' })
+        .then(r => r.json())
+        .then(res => {
+            if (res.error) return;
+            if (!res.team) {
+                el.innerHTML = `Event <strong>#${res.event_id}</strong> • Not currently in a party.`;
+                return;
+            }
+            const t = res.team;
+            const statusTag = t.reward_claimed
+                ? '<span style="color:#16a34a; font-weight:600;">Completed &amp; Claimed</span>'
+                : (t.orders_completed >= 9
+                    ? '<span style="color:#d97706; font-weight:600;">Completed (Reward Unclaimed)</span>'
+                    : '<span style="color:#0284c7; font-weight:600;">In Progress</span>');
+            el.innerHTML = `Party <strong>#${t.team_id}</strong> (Event #${res.event_id}) • <strong>${t.member_count}/4</strong> players (${(t.members || []).join(', ')}) • <strong>${t.orders_completed}/9</strong> orders • ${statusTag}`;
+        })
+        .catch(() => {});
+    }
+
     function requestTseParty() {
         if (!currentSession) return;
         const msg = document.getElementById('party-msg-input').value.trim();
@@ -763,6 +789,20 @@
             message: msg
         }, () => {
             document.getElementById('party-msg-input').value = '';
+            fetchTseStatus();
+        });
+    }
+
+    function relaunchTseOrderboard() {
+        if (!currentSession) return;
+        if (!confirm("Leave your current Team Orderboard party (if any) and launch a brand-new 0/9 orderboard?\n\nOther players in your previous party will keep their progress.")) {
+            return;
+        }
+        apiCall('/api/dashboard/relaunch_tse_orderboard', {
+            uid: currentSession.uid,
+            token: currentSession.token
+        }, () => {
+            fetchTseStatus();
         });
     }
 

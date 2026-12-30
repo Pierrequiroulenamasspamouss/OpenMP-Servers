@@ -1,4 +1,4 @@
-from flask import Blueprint, jsonify, current_app
+from flask import Blueprint, jsonify
 import os
 import json
 
@@ -56,11 +56,7 @@ def get_sales(user_id):
     """
     Returns available sales for a user, filtered by ShopSchedule.json and player level.
     """
-    from utils.db import get_player_data, is_nopromo_user, get_player_event_flags
-    
-    nopromo_active = is_nopromo_user(user_id)
-    if nopromo_active:
-        print(f"[SALES] User {user_id} is in nopromousers.txt, forcing ALL OFFERS to DISABLED / Level 999", flush=True)
+    from utils.db import get_player_data, get_player_event_flags
 
     print(f"[SALES] Fetching sales for user {user_id}", flush=True)
     
@@ -235,27 +231,6 @@ def get_sales(user_id):
                     "SaleDefinition": json.dumps(d_copy)
                 })
                 handled_ids.add(pid_str)
-            
-        # Last step: if user is restricted, force everything to be disabled and level 999
-        # EXCEPT for permanent items (currency, basic packs) to avoid client crashes
-        if nopromo_active:
-            restricted_count = 0
-            for sale in user_sales:
-                sale_id_str = str(sale.get("SaleId", ""))
-                if sale_id_str in PERMANENT_IDS:
-                    continue
-                    
-                try:
-                    sd = json.loads(sale["SaleDefinition"])
-                    sd["DISABLED"] = True
-                    sd["UNLOCKLEVEL"] = 999
-                    sd["UTCSTARTDATE"] = 0
-                    sd["UTCENDDATE"] = 1
-                    sale["SaleDefinition"] = json.dumps(sd)
-                    restricted_count += 1
-                except Exception as e:
-                    print(f"[SALES] Error overriding sale for restricted user: {e}")
-            print(f"[SALES] Restricted user {user_id}: {restricted_count} promo packs disabled, permanent packs kept active.", flush=True)
 
         if not user_sales:
             print(f"[SALES] WARNING: Returning empty sales list for user {user_id}", flush=True)
